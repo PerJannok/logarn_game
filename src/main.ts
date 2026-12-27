@@ -43,6 +43,8 @@ const piers: Pier[] = [
   { base: [143.4, -79], end: [178.5, -113.5], width: 3.2 },
 ]
 
+const pierGroups: THREE.Group[] = []
+
 type RoadSample = { points: THREE.Vector3[]; halfWidth: number }
 const roadSamples: RoadSample[] = []
 const solidColliders: THREE.Box3[] = []
@@ -313,7 +315,7 @@ function makeBoat(parent: THREE.Object3D, x: number, z: number, rotation: number
   parent.add(boat)
 }
 
-function makePier(pier: Pier, boatMaterials: THREE.Material[]): void {
+function makePier(pier: Pier, boatMaterials: THREE.Material[]): THREE.Group {
   const { mid, dir, length } = pierFrame(pier)
   const group = new THREE.Group()
   group.position.set(mid.x, 0, mid.y)
@@ -336,6 +338,7 @@ function makePier(pier: Pier, boatMaterials: THREE.Material[]): void {
     const z = -length / 2 + 10 + index * ((length - 14) / boatCount)
     makeBoat(group, side * (pier.width / 2 + 1.3), z, 0.06 * side, boatMaterials[index % boatMaterials.length], index % 3 === 2 ? 0.8 : 1)
   }
+  return group
 }
 
 function makeLakeAndDock(): void {
@@ -358,7 +361,7 @@ function makeLakeAndDock(): void {
     mats.trim,
     new THREE.MeshStandardMaterial({ color: '#d8d4c6', roughness: 0.6 }),
   ]
-  piers.forEach((pier) => makePier(pier, boatMaterials))
+  piers.forEach((pier) => pierGroups.push(makePier(pier, boatMaterials)))
 
   // Footpath along the shore joining the end of the boat road to both piers.
   makeSurfacePath([piers[0].base, [122, -97], [130, -90], [136, -86], piers[1].base], 3, mats.gravel, 0.02)
@@ -395,9 +398,133 @@ function makeTree(x: number, z: number, pine = true, scale = 1): void {
   }
 }
 
+const gltfLoader = new GLTFLoader()
+
+// Small props are built from primitives at real scale (metres, base at y = 0) to match the low-poly look.
+const propMats = {
+  stoolSeat: new THREE.MeshStandardMaterial({ color: '#b88f5c', roughness: 0.85 }),
+  stoolLeg: new THREE.MeshStandardMaterial({ color: '#8e6a42', roughness: 0.9 }),
+  jerrycan: new THREE.MeshStandardMaterial({ color: '#56603f', roughness: 0.55, metalness: 0.35 }),
+  pot: new THREE.MeshStandardMaterial({ color: '#a65a3d', roughness: 0.92 }),
+  stem: new THREE.MeshStandardMaterial({ color: '#4c6b3a', roughness: 0.8 }),
+  leaf: new THREE.MeshStandardMaterial({ color: '#2d5431', roughness: 0.42 }),
+  spathe: new THREE.MeshStandardMaterial({ color: '#c12f2a', roughness: 0.35 }),
+  spadix: new THREE.MeshStandardMaterial({ color: '#e6cf76', roughness: 0.7 }),
+}
+
+function rod(parent: THREE.Object3D, from: THREE.Vector3, to: THREE.Vector3, radius: number, material: THREE.Material): void {
+  const direction = to.clone().sub(from)
+  const mesh = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, direction.length(), 5), material)
+  mesh.position.copy(from).add(to).multiplyScalar(0.5)
+  mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction.normalize())
+  mesh.castShadow = true
+  parent.add(mesh)
+}
+
+// A flat, pointed leaf whose base sits at `tip`, reaching outward along `angle` and tilted down by `droop`.
+function leafBlade(parent: THREE.Object3D, tip: THREE.Vector3, angle: number, droop: number, width: number, length: number, material: THREE.Material): void {
+  const pivot = new THREE.Group()
+  pivot.position.copy(tip)
+  pivot.rotation.set(droop, Math.PI / 2 - angle, 0, 'YXZ')
+  const blade = new THREE.Mesh(new THREE.SphereGeometry(1, 8, 5), material)
+  blade.scale.set(width / 2, 0.006, length / 2)
+  blade.position.z = length / 2
+  blade.castShadow = true
+  pivot.add(blade)
+  parent.add(pivot)
+}
+
+function makeFoldingStool(): THREE.Group {
+  const stool = new THREE.Group()
+  for (const z of [-0.075, 0, 0.075]) box(stool, 0, 0.43, z, 0.46, 0.025, 0.065, propMats.stoolSeat)
+  for (const z of [-0.15, 0.15]) {
+    box(stool, 0, 0.21, z, 0.035, 0.58, 0.03, propMats.stoolLeg, 0.76)
+    box(stool, 0, 0.21, z + Math.sign(z) * 0.03, 0.035, 0.58, 0.03, propMats.stoolLeg, -0.76)
+  }
+  const pin = cylinder(stool, 0, 0.21, 0, 0.012, 0.012, 0.42, mats.metal, 6)
+  pin.rotation.x = Math.PI / 2
+  for (const x of [-0.2, 0.2]) box(stool, x, 0.02, 0, 0.035, 0.035, 0.38, propMats.stoolLeg)
+  return stool
+}
+
+function makeJerrycan(): THREE.Group {
+  const can = new THREE.Group()
+  box(can, 0, 0.2, 0, 0.34, 0.4, 0.16, propMats.jerrycan)
+  box(can, 0, 0.405, 0, 0.3, 0.02, 0.14, propMats.jerrycan)
+  // The pressed X on each flat side.
+  for (const z of [-0.082, 0.082]) {
+    for (const tilt of [0.86, -0.86]) box(can, 0, 0.2, z, 0.42, 0.022, 0.012, propMats.jerrycan, tilt)
+  }
+  // Triple carry handle and the spout cap.
+  box(can, -0.05, 0.465, 0, 0.2, 0.025, 0.03, propMats.jerrycan)
+  for (const x of [-0.14, -0.05, 0.04]) box(can, x, 0.435, 0, 0.022, 0.05, 0.028, propMats.jerrycan)
+  const spout = cylinder(can, 0.125, 0.44, 0, 0.028, 0.032, 0.07, mats.metal, 8)
+  spout.rotation.z = -0.45
+  return can
+}
+
+function makeAnthurium(): THREE.Group {
+  const plant = new THREE.Group()
+  cylinder(plant, 0, 0.11, 0, 0.16, 0.12, 0.22, propMats.pot, 12)
+  cylinder(plant, 0, 0.225, 0, 0.17, 0.17, 0.03, propMats.pot, 12)
+  cylinder(plant, 0, 0.232, 0, 0.145, 0.145, 0.02, mats.dirt, 12)
+  const base = new THREE.Vector3(0, 0.23, 0)
+  const leafCount = 7
+  for (let index = 0; index < leafCount; index += 1) {
+    const angle = index / leafCount * Math.PI * 2 + Math.sin(index * 3.1) * 0.25
+    const reach = 0.1 + (index % 3) * 0.03
+    const tip = new THREE.Vector3(Math.cos(angle) * reach, 0.42 + (index % 3) * 0.06, Math.sin(angle) * reach)
+    rod(plant, base, tip, 0.006, propMats.stem)
+    leafBlade(plant, tip, angle, 0.55 + (index % 2) * 0.25, 0.13, 0.2, propMats.leaf)
+  }
+  for (let index = 0; index < 3; index += 1) {
+    const angle = index / 3 * Math.PI * 2 + 0.5
+    const tip = new THREE.Vector3(Math.cos(angle) * 0.07, 0.56 + index * 0.04, Math.sin(angle) * 0.07)
+    rod(plant, base, tip, 0.005, propMats.stem)
+    leafBlade(plant, tip, angle, -0.15, 0.09, 0.12, propMats.spathe)
+    const outward = new THREE.Vector3(Math.cos(angle), 0, Math.sin(angle))
+    rod(plant, tip, tip.clone().add(outward.multiplyScalar(0.02)).add(new THREE.Vector3(0, 0.07, 0)), 0.008, propMats.spadix)
+  }
+  return plant
+}
+
+type PropPlacement = { position: [number, number, number]; rotation?: number; scale?: number; parent?: THREE.Object3D }
+
+function placeProp(build: () => THREE.Group, placements: PropPlacement[]): void {
+  placements.forEach(({ position, rotation = 0, scale = 1, parent = scene }) => {
+    const prop = build()
+    prop.position.set(...position)
+    prop.rotation.y = rotation
+    prop.scale.setScalar(scale)
+    parent.add(prop)
+  })
+}
+
+const deckTop = 1.19
+const pierDeckTop = 0.6
+
+function placeProps(): void {
+  // Folding stools set out on the deck.
+  placeProp(makeFoldingStool, [
+    { position: [-3.2, deckTop, 11.6], rotation: 0.4 },
+    { position: [-1.5, deckTop, 12.3], rotation: -0.7 },
+    { position: [4.8, deckTop, 8.2], rotation: 1.9 },
+  ])
+  // Potted anthuriums by the railing and the house wall.
+  placeProp(makeAnthurium, [
+    { position: [7.2, deckTop, 13.1], rotation: 0.3 },
+    { position: [-9.6, deckTop, 7.0], rotation: 2.4 },
+  ])
+  // Jerrycans: one by the garage door, one on the long pier for the boats.
+  const longPierLength = pierFrame(piers[0]).length
+  placeProp(makeJerrycan, [
+    { position: [25.0, 0, 0.5], rotation: -0.35 },
+    { position: [piers[0].width / 2 - 0.55, pierDeckTop, longPierLength / 2 - 4.5], rotation: 1.3, parent: pierGroups[0] },
+  ])
+}
+
 function loadHouseModel(): void {
-  const loader = new GLTFLoader()
-  loader.load('/assets/9_16_2025.glb', (gltf) => {
+  gltfLoader.load('/assets/9_16_2025.glb', (gltf) => {
     const house = gltf.scene
     house.traverse((object) => {
       if (!(object instanceof THREE.Mesh)) return
@@ -634,6 +761,7 @@ function makeYard(): void {
   makeSauna()
   makeSmoker()
   makeChallengeProps()
+  placeProps()
 
   for (let i = 0; i < 8; i += 1) {
     const flower = new THREE.Mesh(new THREE.SphereGeometry(0.11, 6, 5), new THREE.MeshStandardMaterial({ color: i % 2 ? '#c17b81' : '#dbb1a1', roughness: 0.9 }))

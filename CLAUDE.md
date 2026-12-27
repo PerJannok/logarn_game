@@ -18,7 +18,7 @@ src/style.css         all UI styling (HUD, challenge board, minimap, challenge o
 public/assets/        served at /assets/...
   9_16_2025.glb       house model (loaded with GLTFLoader, scaled to 26 m wide, centred at the origin)
   logarn-house.jpg    reference photo shown in the HUD "field notes" card
-  props/              downloaded prop models; not committed and not used in code yet
+  props/              downloaded 4K Poly Haven models, git-ignored and unused (too heavy); props are built in code instead
 src/counter.ts        leftover from the Vite template; unused
 ```
 
@@ -28,7 +28,7 @@ src/counter.ts        leftover from the Vite template; unused
 2. **UI markup:** one `app.innerHTML` template. It contains the topbar, challenge board, interaction prompt, photo card, minimap SVG, control bar, challenge overlay and toast.
 3. **Renderer and scene:** camera, lights, fog, and the shared `mats` material palette.
 4. **Geometry helpers:** `box`, `cylinder`, `makeSurfacePath` (a flat ribbon along a Catmull-Rom curve, which returns its sample points), and `makeRoad` (dirt shoulder plus gravel, registered for `distanceToRoad`).
-5. **World builders:** `makeLakeAndDock`, `makePier`, `makeBoat`, `makeNeighbourCabin`, `makeTree`, `loadHouseModel`, `makeDeck`, `makeGarage`, `makeSauna`, `makeSmoker` and `makeChallengeProps`, all called from `makeYard()`.
+5. **World builders:** `makeLakeAndDock`, `makePier` (returns its group, kept in `pierGroups`), `makeBoat`, `makeNeighbourCabin`, `makeTree`, `loadHouseModel`, `placeProps` (calls `placeProp(builder, placements)` with `makeFoldingStool`, `makeJerrycan` or `makeAnthurium`, optionally parented to a group such as a pier), `makeDeck`, `makeGarage`, `makeSauna`, `makeSmoker` and `makeChallengeProps`, all called from `makeYard()`.
 6. **Collision:** `canStandAt(x, z)` blocks movement over water (unless the point `isOnPier`) and inside any `solidColliders` box, with a 0.55 m margin.
 7. **Player and activity markers**, then game state as module-level `let`s.
 8. **Activity flow:** `openActivity`, `renderChallenge` (re-renders the overlay HTML), `startChallenge`, `handleChallengeAction`, `finishActivity`, and `updateActivityRows` (the challenge board).
@@ -51,6 +51,8 @@ src/counter.ts        leftover from the Vite template; unused
 - Overlapping flat surfaces need distinct y offsets to avoid z-fighting: ground -0.04, water -0.005, road dirt about -0.018 and road gravel about 0.008 (plus `layer * 0.001` per road), shore strip 0.015, footpath 0.02.
 - Trees are skipped when they would land on a road, on the shore or water, or within 2 m of a collider, using `isClearForTree` in `makeYard`. Colliders created later (house, garage, sauna, smoker) are not known at that point.
 - The house collider is added asynchronously, once the GLB has loaded.
+- Surface heights for placing props: deck top `deckTop` = 1.19, pier decking `pierDeckTop` = 0.6, ground 0. Note that the player always walks at y = 0, except on piers.
+- Build small props from primitives in code, at real scale in metres with the base at y = 0. Use `box`, `cylinder`, `rod` (a cylinder between two points) and `leafBlade`, with shared materials from `mats` and `propMats`. Avoid heavy downloaded models: the 4K Poly Haven props came to 36 MB, and their photo-real look clashes with the flat-shaded style.
 - Progress is saved in `localStorage` under `logarn-local-legends-progress` as an array of completed activity ids.
 - Activities unlock in a chain through `requires`. When you add an activity, add it to the `Activity` union and `activityDefinitions`, give it a branch in `renderMiniGame` and `handleChallengeAction`, and add a world prop if it needs one.
 - UI copy is English, in a calm, understated tone ("Take the long way round."). Place names stay Swedish (Mastvägen, Logarn, Toppviken).
