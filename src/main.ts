@@ -1,5 +1,6 @@
 import './style.css'
 import * as THREE from 'three'
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 
 type Activity = 'sauna' | 'smoker' | 'woodpile' | 'garden' | 'deck-storm' | 'lost-key' | 'lantern-route' | 'trail-run' | 'garage-rally' | 'sauna-series'
 
@@ -16,16 +17,35 @@ type ActivityDefinition = {
 
 const activityDefinitions: ActivityDefinition[] = [
   { id: 'sauna', title: 'Sauna contest', short: 'Catch the breath cues. Keep a steady head.', description: 'The stove is roaring. Catch each breath cue to cool down and outlast the heat.', rule: 'Catch 6 breath cues before your heat tops out.', requires: [], position: [-20, 2] },
-  { id: 'smoker', title: 'Smokehouse', short: 'Dial in the fire. Nail the finish.', description: 'Tend the wood fire and bring the centre of the cut into its target window.', rule: 'Hold the centre temperature steady for 5 seconds.', requires: ['sauna'], position: [15, 11] },
+  { id: 'smoker', title: 'Smokehouse', short: 'Dial in the fire. Nail the finish.', description: 'Tend the wood fire and bring the centre of the cut into its target window.', rule: 'Hold the centre temperature steady for 5 seconds.', requires: ['sauna'], position: [18, 11] },
   { id: 'woodpile', title: 'Woodpile puzzle', short: 'Stack the right lengths in the right order.', description: 'The stove needs a tidy stack. Read the next piece and build the pattern.', rule: 'Stack six logs in the requested short-to-long pattern.', requires: ['smoker'], position: [7, 20] },
   { id: 'garden', title: 'Garden harvest', short: 'Pick ripe fruit. Leave the green ones.', description: 'Fill a small basket with ripe garden fruit without taking the unready ones.', rule: 'Pick 5 ripe apples. Three bad picks spoil the basket.', requires: ['woodpile'], position: [-8, 21] },
   { id: 'deck-storm', title: 'Deck-before-the-rain dash', short: 'Get the deck ready before the shower.', description: 'The weather is turning. Put the loose deck things away in the right order.', rule: 'Stow four things before the rain timer runs out.', requires: ['woodpile'], position: [2, 12], timeLimit: 24 },
   { id: 'lost-key', title: 'Lost key search', short: 'Follow the clues around the yard.', description: 'A key has gone missing. Use the little clues to search the right places.', rule: 'Check the deck, flower bed and shed in clue order.', requires: ['garden', 'deck-storm'], position: [-14, 17] },
   { id: 'lantern-route', title: 'Lantern route', short: 'Light a clear path through the garden.', description: 'Set the evening lanterns in order from the gate to the sauna.', rule: 'Light all four lantern stops in route order.', requires: ['lost-key'], position: [-22, 10] },
   { id: 'trail-run', title: 'Twilight trail run', short: 'Find the checkpoints before dusk.', description: 'Follow the compass calls through the nearby trees and back toward home.', rule: 'Hit five direction checkpoints before the timer expires.', requires: ['lantern-route'], position: [-31, -14], timeLimit: 34 },
-  { id: 'garage-rally', title: 'Friendly garage rally', short: 'Steer cleanly through the gravel cones.', description: 'A gentle run around the drive. Smooth turns beat a fast, messy lap.', rule: 'Call six steering moves without losing the line.', requires: ['trail-run'], position: [19, -4], timeLimit: 30 },
-  { id: 'sauna-series', title: 'Sauna-night series', short: 'The final test: ten calm breaths.', description: 'One more round for the local legend board. Stay calm through a longer set.', rule: 'Catch 10 breath cues in the final sauna set.', requires: ['garage-rally'], position: [-20, -3] },
+  { id: 'garage-rally', title: 'Friendly garage rally', short: 'Steer cleanly through the gravel cones.', description: 'A gentle run around the drive. Smooth turns beat a fast, messy lap.', rule: 'Call six steering moves without losing the line.', requires: ['trail-run'], position: [25, -4], timeLimit: 30 },
+  { id: 'sauna-series', title: 'Sauna-night series', short: 'The final test: ten calm breaths.', description: 'One more round for the local legend board. Stay calm through a longer set.', rule: 'Catch 10 breath cues in the final sauna set.', requires: ['garage-rally'], position: [-25, -3] },
 ]
+
+// World layout traced from the aerial photo of the area: the house (map pin) sits at the origin,
+// image right = +x, image down = +z, roughly 0.5 m per image pixel. The lake lies to the north-east.
+const lakeShoreline: [number, number][] = [[-300, -330], [0, -300], [30, -255], [46, -215], [70, -180], [86, -155], [104, -125], [116, -107.5], [128, -95], [136, -88], [150, -78], [166, -66], [185, -54], [201, -45], [240, -38], [300, -34]]
+
+// Mastvägen: passes north-east of the house, running north-west to south-east.
+const mastvagenRoute: [number, number][] = [[-46.5, -82.5], [-24, -67.5], [1, -45], [21, -27.5], [36, -12.5], [58.5, 15], [86, 40], [106, 60], [126, 87.5], [136, 115], [148.5, 160], [156, 177.5]]
+// Boat road: leaves Mastvägen to the south-east and loops north down to the shore.
+const dockRoadRoute: [number, number][] = [[126, 87.5], [146, 80], [166, 65], [181, 50], [191, 30], [196, -5], [192, -25], [181, -42.5], [166, -55], [151, -67.5], [141, -81], [136, -86]]
+
+type Pier = { base: [number, number]; end: [number, number]; width: number }
+const piers: Pier[] = [
+  { base: [113.9, -105.1], end: [168.5, -151.5], width: 3.6 },
+  { base: [143.4, -79], end: [178.5, -113.5], width: 3.2 },
+]
+
+type RoadSample = { points: THREE.Vector3[]; halfWidth: number }
+const roadSamples: RoadSample[] = []
+const solidColliders: THREE.Box3[] = []
 
 const woodpileOrder = ['short', 'medium', 'long', 'medium', 'short', 'long']
 const deckStowOrder = ['cushions', 'lantern', 'chairs', 'umbrella']
@@ -46,7 +66,7 @@ app.innerHTML = `
     <header class="topbar">
       <a class="wordmark" href="#" aria-label="Logarn Local Legends home"><span class="mark">L</span><span>LOGARN <small>LOCAL LEGENDS</small></span></a>
       <div class="weather"><span class="sun-mark"></span><span>18:42</span><i></i><span>Late summer</span></div>
-      <div class="coordinates"><span class="live-dot"></span> FIELD 01 <b>59.4953 N / 16.9654 E</b></div>
+      <div class="coordinates"><span class="live-dot"></span> FIELD 01 <b>59.4952 N / 16.9653 E</b></div>
     </header>
 
     <section class="intro" aria-label="Game title">
@@ -72,19 +92,25 @@ app.innerHTML = `
     </section>
 
     <div class="minimap" aria-label="Area map">
-      <div class="map-label">MASTVÄGEN <span>•</span> LOGARN</div>
-      <svg viewBox="0 0 170 120" role="img" aria-label="Map showing the house, sauna and smoker">
-        <path class="map-road" d="M-5 94 C35 82 48 93 73 70 S119 49 174 58" />
-        <path class="map-drive" d="M77 72 C75 60 78 50 86 43" />
-        <path class="map-deck" d="M53 52h42v22H53z" />
-        <path class="map-sauna-path" d="M58 62 32 43" />
-        <rect class="map-house" x="65" y="46" width="20" height="12" rx="1" />
-        <circle class="map-sauna" cx="31" cy="42" r="4" />
-        <circle class="map-smoker" cx="94" cy="67" r="3" />
-        <path class="map-player" d="M126 81a5 5 0 1 0 0-10 5 5 0 0 0 0 10m0-4v8m-4-4h8" />
-        <path class="map-trees" d="m17 18 5-10 5 10zm16 11 4-8 4 8zm91-5 6-12 6 12zm20 76 5-10 5 10z" />
+      <div class="map-label">LOGARN <span>•</span> MASTVÄGEN</div>
+      <svg viewBox="0 0 170 120" role="img" aria-label="Map showing the homestead road to the lake and boat dock">
+        <path class="map-water" d="M86 0 87 2.8 95.5 15 101 23.8 107.4 34.3 111.6 40.4 115.8 44.8 118.6 47.2 123.5 50.7 129 54.9 135.8 59.1 141.4 62.3 155 64.7 170 65.6V0z" />
+        <path class="map-shore" d="M86 0 87 2.8 95.5 15 101 23.8 107.4 34.3 111.6 40.4 115.8 44.8 118.6 47.2 123.5 50.7 129 54.9 135.8 59.1 141.4 62.3 155 64.7 170 65.6" />
+        <path class="map-road" d="M54.7 49.1 62.6 54.4 71.4 62.3 78.4 68.4 83.6 73.6 91.5 83.3 101.1 92 108.1 99 115.1 108.6 118.6 118.3 123 134" />
+        <path class="map-road map-road-minor" d="M115.1 108.6 122.1 106 129.1 100.8 134.4 95.5 137.9 88.5 139.6 76.3 138.2 69.3 134.4 63.1 129.1 58.8 123.9 54.4 120.4 49.7 118.6 47.9" />
+        <path class="map-drive" d="M76.6 79.4 79.4 79.4 82.6 78.4 85.9 76.6M81.9 78.7 80.5 82.9 78 87.8 75.6 89.9 68.6 93.4 60.9 97.3 53.2 101.5 46.9 106.7" />
+        <path class="map-deck" d="M66.8 80.1h8.4v2.8h-8.4z" />
+        <path class="map-sauna-path" d="M67 81.5 64 77" />
+        <rect class="map-house" x="66.5" y="74.5" width="9" height="5.6" rx=".6" />
+        <rect class="map-house" x="76.9" y="75.3" width="3.5" height="2.6" rx=".4" />
+        <path class="map-dock" d="M110.9 41.2 130 25M121.2 50.4 133.5 38.3" />
+        <path class="map-boats" d="M121 31.5q2.5-2 5 0l-1.2 1.8h-2.6zm4.5 6.5q2.5-2 5 0l-1.2 1.8h-2.6zm3.5 7q2.5-2 5 0l-1.2 1.8h-2.6z" />
+        <circle class="map-sauna" cx="64" cy="77" r="2" />
+        <circle class="map-smoker" cx="76.3" cy="81.9" r="1.5" />
+        <path class="map-trees" d="m17 18 5-10 5 10zm16 11 4-8 4 8zm24-12 4-8 4 8zm86 66 5-10 5 10zm-50 26 4-8 4 8zm-62-12 5-10 5 10z" />
+        <g class="map-player" id="map-player" transform="translate(71 85.4)"><circle r="3" /><path d="M0-1.6v3.2M-1.6 0h3.2" /></g>
       </svg>
-      <div class="map-legend"><span><i class="legend-home"></i>HOME</span><span><i class="legend-activity"></i>ACTIVITY</span></div>
+      <div class="map-legend"><span><i class="legend-home"></i>HOME</span><span><i class="legend-activity"></i>ACTIVITY</span><span>DOCK</span></div>
     </div>
 
     <footer class="controlbar">
@@ -112,9 +138,9 @@ app.innerHTML = `
 const canvas = document.querySelector<HTMLCanvasElement>('#world')!
 const scene = new THREE.Scene()
 scene.background = new THREE.Color('#a9c6d0')
-scene.fog = new THREE.Fog('#a9c6d0', 45, 122)
+scene.fog = new THREE.Fog('#a9c6d0', 140, 420)
 
-const camera = new THREE.PerspectiveCamera(54, window.innerWidth / window.innerHeight, 0.1, 180)
+const camera = new THREE.PerspectiveCamera(54, window.innerWidth / window.innerHeight, 0.1, 500)
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance', preserveDrawingBuffer: true })
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.65))
 renderer.setSize(window.innerWidth, window.innerHeight)
@@ -144,6 +170,9 @@ const mats = {
   roof: new THREE.MeshStandardMaterial({ color: '#343a3b', roughness: 0.94 }),
   concrete: new THREE.MeshStandardMaterial({ color: '#96968c', roughness: 1 }),
   timber: new THREE.MeshStandardMaterial({ color: '#79654b', roughness: 1 }),
+  dirt: new THREE.MeshStandardMaterial({ color: '#827a67', roughness: 1 }),
+  shore: new THREE.MeshStandardMaterial({ color: '#a99b78', roughness: 1 }),
+  water: new THREE.MeshStandardMaterial({ color: '#547982', roughness: 0.32, metalness: 0.12 }),
   paleWood: new THREE.MeshStandardMaterial({ color: '#af956c', roughness: 0.93 }),
   glass: new THREE.MeshStandardMaterial({ color: '#a9bec0', roughness: 0.22, metalness: 0.2 }),
   pine: new THREE.MeshStandardMaterial({ color: '#30463b', roughness: 1 }),
@@ -173,6 +202,175 @@ function cylinder(parent: THREE.Object3D, x: number, y: number, z: number, radiu
   return mesh
 }
 
+function makeSurfacePath(points: [number, number][], width: number, material: THREE.Material, y: number): THREE.Vector3[] {
+  const curve = new THREE.CatmullRomCurve3(points.map(([x, z]) => new THREE.Vector3(x, y, z)), false, 'centripetal')
+  const steps = Math.max(24, points.length * 12)
+  const samples = curve.getPoints(steps)
+  const vertices: number[] = []
+  const indices: number[] = []
+
+  samples.forEach((point, index) => {
+    const tangent = curve.getTangent(index / steps)
+    const side = new THREE.Vector3(-tangent.z, 0, tangent.x).normalize().multiplyScalar(width / 2)
+    vertices.push(point.x + side.x, y, point.z + side.z, point.x - side.x, y, point.z - side.z)
+    if (index < steps) {
+      const start = index * 2
+      indices.push(start, start + 2, start + 1, start + 2, start + 3, start + 1)
+    }
+  })
+
+  const geometry = new THREE.BufferGeometry()
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3))
+  geometry.setIndex(indices)
+  geometry.computeVertexNormals()
+  const surface = new THREE.Mesh(geometry, material)
+  surface.receiveShadow = true
+  scene.add(surface)
+  return samples
+}
+
+function makeRoad(points: [number, number][], width: number, layer = 0): void {
+  const offset = layer * 0.001
+  makeSurfacePath(points, width + 3.4, mats.dirt, -0.018 + offset)
+  const samples = makeSurfacePath(points, width, mats.gravel, 0.008 + offset)
+  roadSamples.push({ points: samples, halfWidth: (width + 3.4) / 2 })
+}
+
+function distanceToRoad(x: number, z: number): number {
+  let nearest = Number.POSITIVE_INFINITY
+  for (const { points, halfWidth } of roadSamples) {
+    for (let index = 0; index < points.length - 1; index += 1) {
+      const a = points[index]
+      const b = points[index + 1]
+      const abX = b.x - a.x
+      const abZ = b.z - a.z
+      const t = THREE.MathUtils.clamp(((x - a.x) * abX + (z - a.z) * abZ) / (abX * abX + abZ * abZ || 1), 0, 1)
+      const distance = Math.hypot(x - (a.x + abX * t), z - (a.z + abZ * t)) - halfWidth
+      if (distance < nearest) nearest = distance
+    }
+  }
+  return nearest
+}
+
+function shorelineZAt(x: number): number | null {
+  for (let index = 0; index < lakeShoreline.length - 1; index += 1) {
+    const [startX, startZ] = lakeShoreline[index]
+    const [endX, endZ] = lakeShoreline[index + 1]
+    if (x < startX || x > endX) continue
+    return THREE.MathUtils.lerp(startZ, endZ, (x - startX) / (endX - startX))
+  }
+  return null
+}
+
+function isOverWater(x: number, z: number, margin = 0.6): boolean {
+  const shorelineZ = shorelineZAt(x)
+  return shorelineZ !== null && z < shorelineZ - margin
+}
+
+function pierFrame(pier: Pier): { mid: THREE.Vector2; dir: THREE.Vector2; length: number } {
+  const base = new THREE.Vector2(...pier.base)
+  const end = new THREE.Vector2(...pier.end)
+  return { mid: base.clone().add(end).multiplyScalar(0.5), dir: end.clone().sub(base).normalize(), length: base.distanceTo(end) }
+}
+
+function isOnPier(x: number, z: number): boolean {
+  return piers.some((pier) => {
+    const { mid, dir, length } = pierFrame(pier)
+    const relX = x - mid.x
+    const relZ = z - mid.y
+    const along = relX * dir.x + relZ * dir.y
+    const across = relX * -dir.y + relZ * dir.x
+    const halfWidth = along > length / 2 - 5 ? pier.width / 2 + 1.6 : pier.width / 2
+    return Math.abs(across) <= halfWidth - 0.15 && along >= -length / 2 && along <= length / 2 - 0.3
+  })
+}
+
+function makeNeighbourCabin(x: number, z: number, rotation = 0): void {
+  const cabin = new THREE.Group()
+  cabin.position.set(x, 0, z)
+  cabin.rotation.y = rotation
+  scene.add(cabin)
+  box(cabin, 0, 0.45, 0, 10.2, 0.9, 8.4, mats.concrete)
+  box(cabin, 0, 2.7, 0, 9.6, 3.8, 7.8, mats.redBoard)
+  const nearRoof = box(cabin, 0, 4.85, 2.1, 11.4, 0.38, 5.3, mats.roof)
+  nearRoof.rotation.x = 0.39
+  const farRoof = box(cabin, 0, 4.85, -2.1, 11.4, 0.38, 5.3, mats.roof)
+  farRoof.rotation.x = -0.39
+  box(cabin, -2.5, 2.7, 3.99, 1.8, 1.65, 0.14, mats.glass)
+  box(cabin, 2.4, 2.7, 3.99, 1.8, 1.65, 0.14, mats.glass)
+  solidColliders.push(new THREE.Box3().setFromObject(cabin))
+}
+
+function makeBoat(parent: THREE.Object3D, x: number, z: number, rotation: number, material: THREE.Material, size = 1): void {
+  const boat = new THREE.Group()
+  boat.position.set(x, 0.15 * size, z)
+  boat.rotation.y = rotation
+  const hull = new THREE.Mesh(new THREE.CapsuleGeometry(0.5 * size, 2.8 * size, 3, 8), material)
+  hull.rotation.x = Math.PI / 2
+  hull.castShadow = true
+  boat.add(hull)
+  box(boat, 0, 0.32 * size, 0, 0.66 * size, 0.1, 1.15 * size, mats.paleWood)
+  parent.add(boat)
+}
+
+function makePier(pier: Pier, boatMaterials: THREE.Material[]): void {
+  const { mid, dir, length } = pierFrame(pier)
+  const group = new THREE.Group()
+  group.position.set(mid.x, 0, mid.y)
+  group.rotation.y = Math.atan2(dir.x, dir.y)
+  scene.add(group)
+
+  box(group, 0, 0.38, 0, pier.width, 0.36, length, mats.timber)
+  for (let z = -length / 2 + 0.5; z <= length / 2 - 0.4; z += 1.1) box(group, 0, 0.57, z, pier.width - 0.25, 0.06, 0.12, mats.paleWood)
+  for (const side of [-1, 1]) {
+    for (let z = -length / 2 + 1; z <= length / 2; z += 6) cylinder(group, side * (pier.width / 2 + 0.05), -0.12, z, 0.16, 0.2, 1.05, mats.timber, 6)
+  }
+  // Wider platform at the head of the pier, with a mooring post and a lamp.
+  box(group, 0, 0.38, length / 2 - 2.5, pier.width + 3.2, 0.36, 5, mats.timber)
+  box(group, -(pier.width / 2 + 1.2), 0.74, length / 2 - 1, 0.12, 0.7, 0.12, mats.paleWood)
+  cylinder(group, -(pier.width / 2 + 1.2), 1.25, length / 2 - 1, 0.14, 0.14, 0.25, mats.metal, 8)
+
+  const boatCount = Math.max(2, Math.floor(length / 14))
+  for (let index = 0; index < boatCount; index += 1) {
+    const side = index % 2 ? -1 : 1
+    const z = -length / 2 + 10 + index * ((length - 14) / boatCount)
+    makeBoat(group, side * (pier.width / 2 + 1.3), z, 0.06 * side, boatMaterials[index % boatMaterials.length], index % 3 === 2 ? 0.8 : 1)
+  }
+}
+
+function makeLakeAndDock(): void {
+  const lake = new THREE.Shape()
+  lake.moveTo(-300, 400)
+  lake.lineTo(300, 400)
+  for (const [x, z] of [...lakeShoreline].reverse()) {
+    lake.lineTo(x, -z)
+  }
+  lake.closePath()
+  const water = new THREE.Mesh(new THREE.ShapeGeometry(lake), mats.water)
+  water.rotation.x = -Math.PI / 2
+  water.position.y = -0.005
+  scene.add(water)
+
+  makeSurfacePath(lakeShoreline, 7, mats.shore, 0.015)
+
+  const boatMaterials = [
+    new THREE.MeshStandardMaterial({ color: '#8a513b', roughness: 0.78 }),
+    mats.trim,
+    new THREE.MeshStandardMaterial({ color: '#d8d4c6', roughness: 0.6 }),
+  ]
+  piers.forEach((pier) => makePier(pier, boatMaterials))
+
+  // Footpath along the shore joining the end of the boat road to both piers.
+  makeSurfacePath([piers[0].base, [122, -97], [130, -90], [136, -86], piers[1].base], 3, mats.gravel, 0.02)
+}
+
+function canStandAt(x: number, z: number): boolean {
+  if (isOverWater(x, z) && !isOnPier(x, z)) return false
+  return !solidColliders.some((collider) =>
+    x > collider.min.x - 0.55 && x < collider.max.x + 0.55
+      && z > collider.min.z - 0.55 && z < collider.max.z + 0.55)
+}
+
 function makeTree(x: number, z: number, pine = true, scale = 1): void {
   const tree = new THREE.Group()
   tree.position.set(x, 0, z)
@@ -197,42 +395,38 @@ function makeTree(x: number, z: number, pine = true, scale = 1): void {
   }
 }
 
-function makeHouse(): void {
-  const house = new THREE.Group()
-  house.position.set(0, 0, 0)
-  scene.add(house)
-  box(house, 0, 3.05, 0, 26, 5.3, 11, mats.red)
-  box(house, 0, 0.63, 0, 26.8, 1.25, 11.6, mats.concrete)
-  for (let x = -12.45; x <= 12.5; x += 0.62) box(house, x, 3.12, 5.57, 0.11, 5.05, 0.12, mats.redBoard)
-  for (const z of [-5.47, 5.47]) box(house, 0, 5.73, z, 27, 0.23, 0.28, mats.trim)
+function loadHouseModel(): void {
+  const loader = new GLTFLoader()
+  loader.load('/assets/9_16_2025.glb', (gltf) => {
+    const house = gltf.scene
+    house.traverse((object) => {
+      if (!(object instanceof THREE.Mesh)) return
+      object.castShadow = true
+      object.receiveShadow = true
+      if (!object.geometry.getAttribute('normal')) object.geometry.computeVertexNormals()
+      const materials = Array.isArray(object.material) ? object.material : [object.material]
+      materials.forEach((material) => {
+        if (!(material instanceof THREE.MeshStandardMaterial)) return
+        material.metalness = 0
+        material.roughness = 0.9
+      })
+    })
 
-  const roofNear = box(house, 0, 6.05, 3.1, 28.5, 0.48, 7.9, mats.roof)
-  roofNear.rotation.x = 0.35
-  const roofFar = box(house, 0, 6.05, -3.1, 28.5, 0.48, 7.9, mats.roof)
-  roofFar.rotation.x = -0.35
-  box(house, 0, 5.73, 7.0, 28.8, 0.38, 0.4, mats.trim)
-  box(house, 0, 5.73, -7.0, 28.8, 0.38, 0.4, mats.trim)
-  box(house, -12.9, 3.0, 0, 0.34, 5.7, 11.7, mats.trim)
-  box(house, 12.9, 3.0, 0, 0.34, 5.7, 11.7, mats.trim)
-  box(house, -4.8, 3.0, 5.62, 3.05, 2.45, 0.28, mats.trim)
-  box(house, -4.8, 3.0, 5.8, 2.68, 2.1, 0.13, mats.glass)
-  box(house, -4.8, 3.0, 5.9, 0.08, 2.1, 0.12, mats.trim)
-  box(house, -8.7, 3.2, 5.61, 2.4, 2.5, 0.28, mats.trim)
-  box(house, -8.7, 3.2, 5.8, 2.04, 2.15, 0.13, mats.glass)
-  box(house, 7.7, 3.1, 5.61, 2.7, 2.6, 0.28, mats.trim)
-  box(house, 7.7, 3.1, 5.8, 2.32, 2.25, 0.13, mats.glass)
+    house.updateMatrixWorld(true)
+    const bounds = new THREE.Box3().setFromObject(house)
+    const size = bounds.getSize(new THREE.Vector3())
+    const center = bounds.getCenter(new THREE.Vector3())
+    const horizontalSize = Math.max(size.x, size.z)
+    const scale = horizontalSize > 0 ? 26 / horizontalSize : 1
 
-  box(house, 0.25, 2.45, 5.7, 2.25, 3.95, 0.42, mats.paleWood)
-  box(house, 0.25, 2.55, 5.94, 1.05, 2.2, 0.08, mats.glass)
-  box(house, -1.02, 2.55, 5.92, 0.14, 3.9, 0.14, mats.trim)
-  cylinder(house, 1.0, 2.35, 6.0, 0.075, 0.075, 0.12, mats.metal, 8).rotation.x = Math.PI / 2
-  box(house, 0.25, 0.85, 5.7, 2.7, 0.18, 1.15, mats.paleWood)
-
-  const chimney = box(house, 4.4, 8.15, -1.7, 0.9, 3.1, 0.85, mats.trim)
-  chimney.rotation.z = 0
-  box(house, 4.4, 9.72, -1.7, 1.1, 0.22, 1.05, mats.metal)
-  cylinder(house, -12.1, 3.05, 5.4, 0.15, 0.15, 5.5, mats.metal, 8)
-  cylinder(house, 12.2, 3.05, 5.4, 0.15, 0.15, 5.5, mats.metal, 8)
+    house.scale.setScalar(scale)
+    house.position.set(-center.x * scale, -bounds.min.y * scale, -center.z * scale)
+    house.updateMatrixWorld(true)
+    scene.add(house)
+    solidColliders.push(new THREE.Box3().setFromObject(house))
+  }, undefined, (error) => {
+    console.error('Could not load the 9_16_2025.glb house model.', error)
+  })
 }
 
 function makeDeck(): void {
@@ -266,6 +460,7 @@ function makeGarage(): void {
   box(garage, -1.1, 1.8, 3.82, 5.6, 3.0, 0.25, mats.trim)
   box(garage, -1.1, 1.8, 4.0, 5.2, 2.65, 0.12, mats.glass)
   box(garage, 2.3, 1.8, 3.9, 3.1, 3.25, 0.2, mats.paleWood)
+  solidColliders.push(new THREE.Box3().setFromObject(garage))
 }
 
 function makeSauna(): void {
@@ -284,6 +479,7 @@ function makeSauna(): void {
   const glow = new THREE.PointLight('#f0a25f', 6, 11)
   glow.position.set(-1.1, 2.0, 4.2)
   sauna.add(glow)
+  solidColliders.push(new THREE.Box3().setFromObject(sauna))
 }
 
 function makeSmoker(): void {
@@ -301,6 +497,7 @@ function makeSmoker(): void {
   const glow = new THREE.PointLight('#ed8d3c', 1.8, 5)
   glow.position.set(-0.2, 0.55, 1.2)
   smoker.add(glow)
+  solidColliders.push(new THREE.Box3().setFromObject(smoker))
 }
 
 function makeChallengeProps(): void {
@@ -345,25 +542,25 @@ function makeChallengeProps(): void {
 }
 
 function makeYard(): void {
-  const ground = new THREE.Mesh(new THREE.PlaneGeometry(150, 150), mats.grass)
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(600, 600), mats.grass)
   ground.rotation.x = -Math.PI / 2
-  ground.position.y = -0.04
+  ground.position.set(0, -0.04, -80)
   ground.receiveShadow = true
   scene.add(ground)
 
-  const drive = new THREE.Shape()
-  drive.moveTo(6, 38)
-  drive.quadraticCurveTo(10, 27, 17, 21)
-  drive.quadraticCurveTo(25, 14, 28, 4)
-  drive.lineTo(35, 4)
-  drive.quadraticCurveTo(31, 17, 22, 25)
-  drive.quadraticCurveTo(14, 31, 12, 40)
-  drive.closePath()
-  const road = new THREE.Mesh(new THREE.ShapeGeometry(drive), mats.gravel)
-  road.rotation.x = -Math.PI / 2
-  road.position.y = 0.015
-  road.receiveShadow = true
-  scene.add(road)
+  makeRoad(mastvagenRoute, 4.6)
+  makeRoad(dockRoadRoute, 4.0, 1)
+  // Driveway from the garage out to Mastvägen, and the old track heading south-west.
+  makeRoad([[16, 4], [24, 4], [33, 1], [42.5, -4]], 3.2, 2)
+  makeRoad([[31, 2], [27, 14], [20, 28], [13, 34], [-7, 44], [-29, 55], [-51, 67], [-69, 82]], 2.4, 3)
+  makeLakeAndDock()
+  makeNeighbourCabin(-48, -36, 0.18)
+  makeNeighbourCabin(78, -55, -0.24)
+  makeNeighbourCabin(-68, 51, -0.36)
+  // Neighbours along Mastvägen, as in the aerial photo.
+  makeNeighbourCabin(108, 34, -0.8)
+  makeNeighbourCabin(4, -92, -0.75)
+  makeNeighbourCabin(-14, -100, -0.75)
 
   const gardenWall = new THREE.Group()
   scene.add(gardenWall)
@@ -386,12 +583,43 @@ function makeYard(): void {
     [-38, 23, 1.45], [-29, 34, 1.25], [-16, 39, 1.35], [0, 40, 1.25], [37, 34, 1.4], [41, 18, 1.3], [36, 5, 1.1],
     [-26, -17, 0.85], [31, -22, 0.9], [25, 31, 0.92], [-39, 1, 0.9], [13, -31, 0.9], [-4, 35, 0.9],
   ]
-  treeLine.forEach(([x, z, scale], index) => makeTree(x, z, index % 4 !== 1, scale))
+  const isClearForTree = (x: number, z: number): boolean => distanceToRoad(x, z) > 2.5 && !isOverWater(x, z, -4)
+    && !solidColliders.some((collider) => x > collider.min.x - 2 && x < collider.max.x + 2 && z > collider.min.z - 2 && z < collider.max.z + 2)
+  treeLine.forEach(([x, z, scale], index) => { if (isClearForTree(x, z)) makeTree(x, z, index % 4 !== 1, scale) })
+  const surroundingTrees = [
+    [-105, -80, 1.2], [-116, -49, 1.1], [-94, -15, 1.25], [-112, 18, 1.35], [-91, 48, 1.1], [-101, 80, 1.2],
+    [-132, -68, 1.35], [-126, -25, 1.15], [-137, 32, 1.3], [-120, 70, 1.15],
+    [107, -89, 1.2], [118, -51, 1.35], [103, -17, 1.1], [116, 22, 1.25], [98, 54, 1.3], [121, 82, 1.1],
+    [142, -73, 1.25], [135, -31, 1.1], [141, 14, 1.35], [133, 59, 1.15],
+    [-84, -79, 1.1], [-112, -84, 1.2], [-145, -82, 1.1], [-95, -72, 1.3],
+    [112, -96, 1.25], [135, -95, 1.15], [153, -117, 1.3], [117, -99, 1.1],
+  ] as [number, number, number][]
+  surroundingTrees.forEach(([x, z, scale], index) => { if (isClearForTree(x, z)) makeTree(x, z, index % 4 !== 1, scale) })
+
+  // Forest lining Mastvägen and the boat road, like the wooded slope in the aerial photo.
+  let roadsideIndex = 0
+  for (const route of [mastvagenRoute, dockRoadRoute]) {
+    const curve = new THREE.CatmullRomCurve3(route.map(([x, z]) => new THREE.Vector3(x, 0, z)), false, 'centripetal')
+    const count = Math.floor(curve.getLength() / 7)
+    for (let step = 0; step <= count; step += 1) {
+      roadsideIndex += 1
+      const point = curve.getPointAt(step / count)
+      const tangent = curve.getTangentAt(step / count)
+      const side = roadsideIndex % 2 ? 1 : -1
+      const offset = 8 + Math.abs(Math.sin(roadsideIndex * 12.9898)) * 9
+      const x = point.x - tangent.z * offset * side
+      const z = point.z + tangent.x * offset * side
+      if (Math.abs(x) < 42 && Math.abs(z) < 42) continue
+      if (!isClearForTree(x, z)) continue
+      makeTree(x, z, roadsideIndex % 5 !== 2, 1 + Math.abs(Math.cos(roadsideIndex * 4.1)) * 0.45)
+    }
+  }
 
   for (let i = 0; i < 38; i += 1) {
     const x = Math.sin(i * 19.2) * 34
     const z = Math.cos(i * 7.4) * 34
     if (Math.abs(x) < 15 && z > -8 && z < 22) continue
+    if (distanceToRoad(x, z) < 0.5) continue
     const stone = new THREE.Mesh(new THREE.DodecahedronGeometry(0.22 + (i % 4) * 0.08, 0), i % 2 ? mats.gravel : mats.concrete)
     stone.position.set(x, 0.08, z)
     stone.scale.y = 0.6
@@ -400,7 +628,7 @@ function makeYard(): void {
     scene.add(stone)
   }
 
-  makeHouse()
+  loadHouseModel()
   makeDeck()
   makeGarage()
   makeSauna()
@@ -483,6 +711,7 @@ const prompt = document.querySelector<HTMLElement>('#interaction-prompt')!
 const content = document.querySelector<HTMLElement>('#challenge-content')!
 const toast = document.querySelector<HTMLElement>('#toast')!
 const activityList = document.querySelector<HTMLElement>('#activity-list')!
+const mapPlayer = document.querySelector<SVGGElement>('#map-player')!
 
 function showToast(message: string): void {
   toast.textContent = message
@@ -879,9 +1108,11 @@ function animate(): void {
   const sideways = Number(keys.has('d')) - Number(keys.has('a'))
   if (forward || sideways) {
     const direction = new THREE.Vector3(-Math.sin(yaw) * forward + Math.cos(yaw) * sideways, 0, -Math.cos(yaw) * forward - Math.sin(yaw) * sideways).normalize()
-    player.position.addScaledVector(direction, delta * 5.1)
-    player.position.x = THREE.MathUtils.clamp(player.position.x, -43, 43)
-    player.position.z = THREE.MathUtils.clamp(player.position.z, -44, 44)
+    const nextX = THREE.MathUtils.clamp(player.position.x + direction.x * delta * 5.1, -160, 215)
+    const nextZ = THREE.MathUtils.clamp(player.position.z + direction.z * delta * 5.1, -170, 185)
+    if (canStandAt(nextX, player.position.z)) player.position.x = nextX
+    if (canStandAt(player.position.x, nextZ)) player.position.z = nextZ
+    player.position.y = isOnPier(player.position.x, player.position.z) ? 0.58 : 0
     player.rotation.y = Math.atan2(direction.x, direction.z)
     body.position.y = 1.0 + Math.sin(performance.now() * 0.012) * 0.045
   }
@@ -959,6 +1190,9 @@ function animate(): void {
       }
     }
   }
+
+  // Minimap uses 0.35 map units per metre with the house at (71, 78).
+  mapPlayer.setAttribute('transform', `translate(${(71 + player.position.x * 0.35).toFixed(1)} ${(78 + player.position.z * 0.35).toFixed(1)})`)
 
   renderer.render(scene, camera)
   requestAnimationFrame(animate)
