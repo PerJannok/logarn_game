@@ -1,6 +1,7 @@
 import './style.css'
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 
 type Activity = 'sauna' | 'smoker' | 'woodpile' | 'garden' | 'deck-storm' | 'lost-key' | 'lantern-route' | 'trail-run' | 'garage-rally' | 'sauna-series'
 
@@ -84,6 +85,12 @@ app.innerHTML = `
       <div class="panel-foot"><span class="tiny-pin"></span><span id="progress-hint">Complete events to unlock more.</span><span class="distance" id="distance">~ 24 m</span></div>
     </aside>
 
+    <aside class="wardrobe" id="wardrobe" aria-label="Wardrobe" aria-hidden="true">
+      <div class="panel-heading"><div><span class="eyebrow">LOCAL LEGENDS / OUTFIT</span><h2>Wardrobe</h2></div><button class="close-button" type="button" data-wardrobe-close aria-label="Close wardrobe">×</button></div>
+      <div class="wardrobe-sections" id="wardrobe-sections"></div>
+      <button class="primary-action full-action" type="button" data-wardrobe-close>Looking good <span>↗</span></button>
+    </aside>
+
     <div class="interaction-prompt" id="interaction-prompt" aria-live="polite"><kbd>E</kbd><span>Start activity</span></div>
     <div class="center-reticle" aria-hidden="true"><i></i><b></b></div>
 
@@ -119,6 +126,7 @@ app.innerHTML = `
       <div class="control-group"><span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></span><small>MOVE</small></div>
       <div class="control-group"><kbd class="wide-key">DRAG</kbd><small>LOOK</small></div>
       <div class="control-group"><kbd class="wide-key">E</kbd><small>INTERACT</small></div>
+      <button class="control-group wardrobe-toggle" id="wardrobe-toggle" type="button"><kbd class="wide-key">C</kbd><small>WARDROBE</small></button>
       <span class="control-divider"></span><span class="control-note">Take the long way round.</span>
       <button class="sound-toggle muted" id="sound-toggle" type="button" aria-label="Toggle ambient sound" aria-pressed="false" title="Toggle ambient sound"><span class="sound-bars"><i></i><i></i><i></i></span></button>
     </footer>
@@ -161,6 +169,10 @@ sun.shadow.camera.left = -48
 sun.shadow.camera.right = 48
 sun.shadow.camera.top = 48
 sun.shadow.camera.bottom = -48
+// The sun sits about 44 m from the origin; keep the shadow volume no deeper than the yard needs,
+// so distant forest isn't drawn into the shadow map.
+sun.shadow.camera.near = 1
+sun.shadow.camera.far = 110
 scene.add(sun)
 
 const mats = {
@@ -364,38 +376,447 @@ function makeLakeAndDock(): void {
   piers.forEach((pier) => pierGroups.push(makePier(pier, boatMaterials)))
 
   // Footpath along the shore joining the end of the boat road to both piers.
-  makeSurfacePath([piers[0].base, [122, -97], [130, -90], [136, -86], piers[1].base], 3, mats.gravel, 0.02)
+  roadSamples.push({ points: makeSurfacePath([piers[0].base, [122, -97], [130, -90], [136, -86], piers[1].base], 3, mats.gravel, 0.02), halfWidth: 1.5 })
 }
 
 function canStandAt(x: number, z: number): boolean {
   if (isOverWater(x, z) && !isOnPier(x, z)) return false
+  if (hitsObstacle(x, z)) return false
   return !solidColliders.some((collider) =>
     x > collider.min.x - 0.55 && x < collider.max.x + 0.55
       && z > collider.min.z - 0.55 && z < collider.max.z + 0.55)
 }
 
-function makeTree(x: number, z: number, pine = true, scale = 1): void {
-  const tree = new THREE.Group()
-  tree.position.set(x, 0, z)
-  scene.add(tree)
-  cylinder(tree, 0, 1.6 * scale, 0, 0.18 * scale, 0.26 * scale, 3.2 * scale, mats.timber, 6)
-  if (pine) {
-    for (let layer = 0; layer < 3; layer += 1) {
-      const crown = new THREE.Mesh(new THREE.ConeGeometry((1.65 - layer * 0.25) * scale, 3.8 * scale, 7), layer === 1 ? mats.pineLight : mats.pine)
-      crown.position.set(0, (3.15 + layer * 1.45) * scale, 0)
-      crown.castShadow = true
-      tree.add(crown)
-    }
-  } else {
-    const crown = new THREE.Mesh(new THREE.IcosahedronGeometry(1.7 * scale, 1), mats.leaf)
-    crown.position.y = 4.7 * scale
-    crown.castShadow = true
-    tree.add(crown)
-    const crown2 = new THREE.Mesh(new THREE.IcosahedronGeometry(1.2 * scale, 1), mats.pineLight)
-    crown2.position.set(0.9 * scale, 5.2 * scale, 0.35 * scale)
-    crown2.castShadow = true
-    tree.add(crown2)
+// ---------------------------------------------------------------------------
+// Forest: spruce, Scots pine and birch drawn with instancing, plus the forest floor.
+// Each tree type is merged into one geometry per material, then drawn thousands of times with its own
+// position, rotation, lean, size and tint. Wind sway runs on the GPU.
+
+type TreeKind = 'spruce' | 'pine' | 'birch'
+type ForestPlacement = { x: number; z: number; scale: number; rotation: number; leanX: number; leanZ: number; tint: number }
+type InstanceSpec = { x: number; y: number; z: number; rx: number; ry: number; rz: number; sx: number; sy: number; sz: number; tint?: number }
+
+const forestPlacements: Record<TreeKind, ForestPlacement[]> = { spruce: [], pine: [], birch: [] }
+const trunkRadius: Record<TreeKind, number> = { spruce: 0.3, pine: 0.28, birch: 0.18 }
+const windTime = { value: 0 }
+const obstacleCell = 8
+const obstacleGrid = new Map<string, { x: number; z: number; radius: number }[]>()
+
+function seededRandom(seed: number): () => number {
+  let state = seed >>> 0
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0
+    let t = state
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
   }
+}
+
+function addObstacle(x: number, z: number, radius: number): void {
+  const key = `${Math.floor(x / obstacleCell)},${Math.floor(z / obstacleCell)}`
+  const list = obstacleGrid.get(key)
+  if (list) list.push({ x, z, radius })
+  else obstacleGrid.set(key, [{ x, z, radius }])
+}
+
+function hitsObstacle(x: number, z: number, margin = 0.35): boolean {
+  const cellX = Math.floor(x / obstacleCell)
+  const cellZ = Math.floor(z / obstacleCell)
+  for (let dx = -1; dx <= 1; dx += 1) {
+    for (let dz = -1; dz <= 1; dz += 1) {
+      const list = obstacleGrid.get(`${cellX + dx},${cellZ + dz}`)
+      if (list?.some((obstacle) => Math.hypot(x - obstacle.x, z - obstacle.z) < obstacle.radius + margin)) return true
+    }
+  }
+  return false
+}
+
+function hashNoise(x: number, y: number, z: number): number {
+  const value = Math.sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453
+  return value - Math.floor(value)
+}
+
+// Nudge every vertex by a noise offset keyed on its position, so shared corners move together and no cracks open.
+function roughen(geometry: THREE.BufferGeometry, amount: number, flat = false): THREE.BufferGeometry {
+  const result = geometry.index ? geometry.toNonIndexed() : geometry
+  const position = result.getAttribute('position')
+  for (let index = 0; index < position.count; index += 1) {
+    const x = Math.round(position.getX(index) * 1000) / 1000
+    const y = Math.round(position.getY(index) * 1000) / 1000
+    const z = Math.round(position.getZ(index) * 1000) / 1000
+    position.setXYZ(index,
+      x + (hashNoise(x, y, z) - 0.5) * amount,
+      flat ? y : y + (hashNoise(y, z, x) - 0.5) * amount,
+      z + (hashNoise(z, x, y) - 0.5) * amount)
+  }
+  result.computeVertexNormals()
+  return result
+}
+
+function placed(geometry: THREE.BufferGeometry, x: number, y: number, z: number, rx = 0, ry = 0, rz = 0, sx = 1, sy = 1, sz = 1): THREE.BufferGeometry {
+  const result = geometry.index ? geometry.toNonIndexed() : geometry
+  result.applyMatrix4(new THREE.Matrix4().compose(new THREE.Vector3(x, y, z), new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz)), new THREE.Vector3(sx, sy, sz)))
+  return result
+}
+
+function mergeParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  const merged = mergeGeometries(parts)!
+  merged.computeVertexNormals()
+  merged.computeBoundingSphere()
+  return merged
+}
+
+const cutawayTarget = { value: new THREE.Vector3() }
+
+// Sway vertices above `start` (in local units), phase-shifted per instance so trees don't move in step.
+// With `cutaway`, fragments in a narrow tube between the camera and the player, or right by the camera,
+// are dithered away, so dense trees never hide the player or fill the screen. Shadows are unaffected.
+function addSway(material: THREE.Material, start: number, strength: number, cutaway = false): THREE.Material {
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uWindTime = windTime
+    shader.uniforms.uCutawayTarget = cutawayTarget
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nuniform float uWindTime;\nvarying vec3 vForestWorld;')
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        float swayPhase = 0.0;
+        #ifdef USE_INSTANCING
+          swayPhase = instanceMatrix[3].x * 0.21 + instanceMatrix[3].z * 0.17;
+        #endif
+        float swayAmount = max(transformed.y - ${start.toFixed(2)}, 0.0) * ${strength.toFixed(4)};
+        transformed.x += sin(uWindTime * 1.3 + swayPhase) * swayAmount;
+        transformed.z += cos(uWindTime * 0.9 + swayPhase * 1.7) * swayAmount * 0.6;`)
+      .replace('#include <project_vertex>', `#include <project_vertex>
+        #ifdef USE_INSTANCING
+          vForestWorld = (modelMatrix * instanceMatrix * vec4(transformed, 1.0)).xyz;
+        #else
+          vForestWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;
+        #endif`)
+    if (cutaway) {
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\nuniform vec3 uCutawayTarget;\nvarying vec3 vForestWorld;')
+        .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
+          vec3 cutSegment = uCutawayTarget - cameraPosition;
+          float cutAlong = clamp(dot(vForestWorld - cameraPosition, cutSegment) / max(dot(cutSegment, cutSegment), 0.0001), 0.0, 1.0);
+          float cutOffAxis = length(vForestWorld - (cameraPosition + cutSegment * cutAlong));
+          float cut = cutAlong < 0.9 ? smoothstep(2.8, 1.7, cutOffAxis) : 0.0;
+          cut = max(cut, smoothstep(5.5, 3.0, distance(vForestWorld, cameraPosition)));
+          if (cut > 0.0 && fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453) < cut) discard;`)
+    }
+  }
+  material.customProgramCacheKey = () => `sway-${start}-${strength}-${cutaway}`
+  return material
+}
+
+function makeBirchBarkTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas')
+  canvas.width = 64
+  canvas.height = 256
+  const context = canvas.getContext('2d')!
+  context.fillStyle = '#e9e5d9'
+  context.fillRect(0, 0, 64, 256)
+  const random = seededRandom(7)
+  for (let index = 0; index < 80; index += 1) {
+    context.fillStyle = random() < 0.25 ? '#2a2925' : '#55524a'
+    context.fillRect(random() * 64, random() * 256, 4 + random() * 16, 1 + random() * 3)
+  }
+  // Darker, rougher bark toward the foot of the trunk (the bottom of the canvas).
+  for (let index = 0; index < 18; index += 1) {
+    context.fillStyle = random() < 0.5 ? '#35332d' : '#4d4a42'
+    context.fillRect(random() * 64, 200 + random() * 56, 6 + random() * 22, 3 + random() * 12)
+  }
+  const texture = new THREE.CanvasTexture(canvas)
+  texture.colorSpace = THREE.SRGBColorSpace
+  texture.wrapS = THREE.RepeatWrapping
+  texture.anisotropy = 4
+  return texture
+}
+
+const forestMats = {
+  spruceBark: addSway(new THREE.MeshStandardMaterial({ color: '#4a3a2c', roughness: 1 }), 2, 0.011, true),
+  spruceNeedles: addSway(new THREE.MeshStandardMaterial({ color: '#2d4635', roughness: 0.95, flatShading: true }), 2, 0.011, true),
+  pineBarkLow: addSway(new THREE.MeshStandardMaterial({ color: '#5e4c3d', roughness: 1 }), 6, 0.009, true),
+  pineBark: addSway(new THREE.MeshStandardMaterial({ color: '#a8673f', roughness: 0.9 }), 6, 0.009, true),
+  pineNeedles: addSway(new THREE.MeshStandardMaterial({ color: '#3c5a3b', roughness: 0.95, flatShading: true }), 6, 0.009, true),
+  birchBark: addSway(new THREE.MeshStandardMaterial({ map: makeBirchBarkTexture(), roughness: 0.85 }), 3, 0.02, true),
+  birchLeaves: addSway(new THREE.MeshStandardMaterial({ color: '#86a04e', roughness: 0.9, flatShading: true }), 3, 0.02, true),
+  boulder: new THREE.MeshStandardMaterial({ color: '#8d8c85', roughness: 0.95, flatShading: true }),
+  moss: new THREE.MeshStandardMaterial({ color: '#52703a', roughness: 1, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }),
+  blueberry: new THREE.MeshStandardMaterial({ color: '#36532f', roughness: 0.95, flatShading: true }),
+  berry: new THREE.MeshStandardMaterial({ color: '#3a4784', roughness: 0.5 }),
+  fern: addSway(new THREE.MeshStandardMaterial({ color: '#6f9046', roughness: 0.9, flatShading: true }), 0, 0.09),
+  stumpBark: new THREE.MeshStandardMaterial({ color: '#5a4532', roughness: 1 }),
+  stumpTop: new THREE.MeshStandardMaterial({ color: '#c6a678', roughness: 0.95 }),
+  log: new THREE.MeshStandardMaterial({ color: '#6a5541', roughness: 1, flatShading: true }),
+}
+
+type TreePart = { geometry: THREE.BufferGeometry; low: THREE.BufferGeometry; material: THREE.Material; tinted: boolean }
+
+function makeTreeParts(): Record<TreeKind, TreePart[]> {
+  // Norway spruce, about 12 m: a dark cone of drooping tiers.
+  const spruceTiers: THREE.BufferGeometry[] = []
+  for (let tier = 0; tier < 6; tier += 1) {
+    const height = 3.4 - tier * 0.27
+    const cone = roughen(new THREE.ConeGeometry(2.7 - tier * 0.4, height, 9, 2), 0.38)
+    spruceTiers.push(placed(cone, 0, 1.5 + tier * 1.55 + height / 2, 0, 0, tier * 0.7))
+  }
+  const spruceLow = [0, 1, 2].map((tier) => placed(roughen(new THREE.ConeGeometry(2.7 - tier * 0.75, 5 - tier * 0.5, 6), 0.3), 0, 1.5 + tier * 3.1 + (5 - tier * 0.5) / 2, 0, 0, tier))
+  const spruce: TreePart[] = [
+    { geometry: mergeParts([placed(new THREE.CylinderGeometry(0.12, 0.32, 4.5, 7), 0, 2.25, 0)]), low: mergeParts([placed(new THREE.CylinderGeometry(0.12, 0.32, 4.5, 4), 0, 2.25, 0)]), material: forestMats.spruceBark, tinted: false },
+    { geometry: mergeParts(spruceTiers), low: mergeParts(spruceLow), material: forestMats.spruceNeedles, tinted: true },
+  ]
+
+  // Scots pine, about 14 m: a tall bare trunk, grey at the foot and orange above, with a flat crown.
+  const pineCrown: THREE.BufferGeometry[] = []
+  const crownClumps: [number, number, number, number][] = [[0, 12.3, 0, 1.9], [1.5, 11.2, 0.6, 1.5], [-1.3, 11.5, -0.7, 1.55], [0.3, 10.4, -1.4, 1.35], [-0.5, 10.6, 1.3, 1.3]]
+  crownClumps.forEach(([x, y, z, radius]) => pineCrown.push(placed(roughen(new THREE.IcosahedronGeometry(radius, 1), radius * 0.35), x, y, z, 0, 0, 0, 1.15, 0.58, 1.15)))
+  const pineBranches = crownClumps.slice(1).map(([x, y, z]) => {
+    const from = new THREE.Vector3(0, y - 1.6, 0)
+    const to = new THREE.Vector3(x * 0.8, y - 0.2, z * 0.8)
+    const direction = to.clone().sub(from)
+    const branch = new THREE.CylinderGeometry(0.05, 0.08, direction.length(), 5)
+    branch.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction.clone().normalize()))
+    branch.translate((from.x + to.x) / 2, (from.y + to.y) / 2, (from.z + to.z) / 2)
+    return branch.toNonIndexed()
+  })
+  const pineCrownLow = crownClumps.slice(0, 3).map(([x, y, z, radius]) => placed(roughen(new THREE.IcosahedronGeometry(radius * 1.15, 0), radius * 0.3), x, y, z, 0, 0, 0, 1.15, 0.58, 1.15))
+  const pine: TreePart[] = [
+    { geometry: mergeParts([placed(new THREE.CylinderGeometry(0.26, 0.34, 4.5, 8), 0, 2.25, 0)]), low: mergeParts([placed(new THREE.CylinderGeometry(0.26, 0.34, 4.5, 4), 0, 2.25, 0)]), material: forestMats.pineBarkLow, tinted: false },
+    { geometry: mergeParts([placed(new THREE.CylinderGeometry(0.13, 0.26, 7.6, 8), 0, 8.3, 0), ...pineBranches]), low: mergeParts([placed(new THREE.CylinderGeometry(0.13, 0.26, 7.6, 4), 0, 8.3, 0)]), material: forestMats.pineBark, tinted: false },
+    { geometry: mergeParts(pineCrown), low: mergeParts(pineCrownLow), material: forestMats.pineNeedles, tinted: true },
+  ]
+
+  // Birch, about 11 m: a slim white trunk and an airy, light green crown.
+  const birchLeaves: THREE.BufferGeometry[] = []
+  const leafClumps: [number, number, number, number][] = [[0, 9.6, 0, 1.6], [1.2, 8.4, 0.4, 1.35], [-1.1, 8.1, -0.5, 1.4], [0.2, 7.2, 1.1, 1.2], [-0.4, 6.9, -1.2, 1.15], [0.6, 10.6, -0.4, 1.0]]
+  leafClumps.forEach(([x, y, z, radius]) => birchLeaves.push(placed(roughen(new THREE.IcosahedronGeometry(radius, 1), radius * 0.4), x, y, z, 0, 0, 0, 1, 1.2, 1)))
+  const birchBranches = [[1.0, 8.0, 0.3], [-0.9, 7.6, -0.4], [0.2, 6.8, 0.9]].map(([x, y, z]) => {
+    const from = new THREE.Vector3(0, y - 1.5, 0)
+    const to = new THREE.Vector3(x, y, z)
+    const direction = to.clone().sub(from)
+    const branch = new THREE.CylinderGeometry(0.03, 0.05, direction.length(), 5)
+    branch.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction.clone().normalize()))
+    branch.translate((from.x + to.x) / 2, (from.y + to.y) / 2, (from.z + to.z) / 2)
+    return branch.toNonIndexed()
+  })
+  const birchLeavesLow = leafClumps.slice(0, 3).map(([x, y, z, radius]) => placed(roughen(new THREE.IcosahedronGeometry(radius * 1.2, 0), radius * 0.3), x, y, z, 0, 0, 0, 1, 1.2, 1))
+  const birch: TreePart[] = [
+    { geometry: mergeParts([placed(new THREE.CylinderGeometry(0.08, 0.2, 9.5, 9), 0, 4.75, 0), ...birchBranches]), low: mergeParts([placed(new THREE.CylinderGeometry(0.08, 0.2, 9.5, 4), 0, 4.75, 0)]), material: forestMats.birchBark, tinted: false },
+    { geometry: mergeParts(birchLeaves), low: mergeParts(birchLeavesLow), material: forestMats.birchLeaves, tinted: true },
+  ]
+
+  return { spruce, pine, birch }
+}
+
+function plantTree(kind: TreeKind, x: number, z: number, scale: number, random: () => number): void {
+  const lean = kind === 'birch' ? 0.14 : 0.06
+  forestPlacements[kind].push({ x, z, scale, rotation: random() * Math.PI * 2, leanX: (random() - 0.5) * lean, leanZ: (random() - 0.5) * lean, tint: 0.8 + random() * 0.34 })
+  addObstacle(x, z, trunkRadius[kind] * scale)
+}
+
+// Open ground: the home yard, the Toppviken field, roads, the shore and around buildings stay clear.
+function isForestGround(x: number, z: number, roadClearance: number, shoreMargin: number): boolean {
+  if (isOverWater(x, z, -shoreMargin)) return false
+  if ((x / 52) ** 2 + ((z - 4) / 48) ** 2 < 1) return false
+  if (((x + 90) / 34) ** 2 + ((z - 125) / 52) ** 2 < 1) return false
+  if (distanceToRoad(x, z) < roadClearance) return false
+  return !solidColliders.some((collider) => x > collider.min.x - 5 && x < collider.max.x + 5 && z > collider.min.z - 5 && z < collider.max.z + 5)
+}
+
+// Instances are split into square chunks (small near detail, large for distant low-detail trees), so the camera and the shadow pass can skip chunks they don't see,
+// and each chunk is shown only within a distance band (near detail close by, simpler versions far away).
+type ForestChunk = { mesh: THREE.InstancedMesh; center: THREE.Vector3; size: number; near: number; far: number }
+const forestChunks: ForestChunk[] = []
+
+function instanced(geometry: THREE.BufferGeometry, material: THREE.Material, specs: InstanceSpec[], castShadow: boolean, near = 0, far = Number.POSITIVE_INFINITY, chunkSize = 40): void {
+  const groups = new Map<string, InstanceSpec[]>()
+  for (const spec of specs) {
+    const key = `${Math.floor(spec.x / chunkSize)},${Math.floor(spec.z / chunkSize)}`
+    const group = groups.get(key)
+    if (group) group.push(spec)
+    else groups.set(key, [spec])
+  }
+  const matrix = new THREE.Matrix4()
+  const rotation = new THREE.Quaternion()
+  const euler = new THREE.Euler()
+  const colour = new THREE.Color()
+  for (const [key, group] of groups) {
+    const mesh = new THREE.InstancedMesh(geometry, material, group.length)
+    group.forEach((spec, index) => {
+      matrix.compose(new THREE.Vector3(spec.x, spec.y, spec.z), rotation.setFromEuler(euler.set(spec.rx, spec.ry, spec.rz)), new THREE.Vector3(spec.sx, spec.sy, spec.sz))
+      mesh.setMatrixAt(index, matrix)
+      if (spec.tint !== undefined) mesh.setColorAt(index, colour.setScalar(spec.tint))
+    })
+    mesh.castShadow = castShadow
+    mesh.receiveShadow = true
+    mesh.computeBoundingSphere()
+    scene.add(mesh)
+    const [chunkX, chunkZ] = key.split(',').map(Number)
+    forestChunks.push({ mesh, center: new THREE.Vector3((chunkX + 0.5) * chunkSize, 0, (chunkZ + 0.5) * chunkSize), size: chunkSize, near, far })
+  }
+}
+
+function updateForestChunks(cameraPosition: THREE.Vector3): void {
+  for (const chunk of forestChunks) {
+    // Distance to the nearest edge of the chunk, not its centre, so nearby detail never pops out.
+    const dx = Math.max(Math.abs(cameraPosition.x - chunk.center.x) - chunk.size / 2, 0)
+    const dz = Math.max(Math.abs(cameraPosition.z - chunk.center.z) - chunk.size / 2, 0)
+    const distance = Math.hypot(dx, dz)
+    chunk.mesh.visible = distance >= chunk.near && distance < chunk.far
+  }
+}
+
+function makeForest(yardTrees: [number, number, number][]): void {
+  const random = seededRandom(20250916)
+  const kindFor = (x: number, z: number): TreeKind => {
+    const roll = random()
+    // More birch and pine near the lake, mostly spruce inland.
+    if (isOverWater(x, z, -25)) return roll < 0.45 ? 'birch' : roll < 0.75 ? 'pine' : 'spruce'
+    return roll < 0.58 ? 'spruce' : roll < 0.82 ? 'pine' : 'birch'
+  }
+  const scatter = (minX: number, maxX: number, minZ: number, maxZ: number, cell: number, skip?: (x: number, z: number) => boolean): void => {
+    for (let cellX = minX; cellX < maxX; cellX += cell) {
+      for (let cellZ = minZ; cellZ < maxZ; cellZ += cell) {
+        if (skip?.(cellX, cellZ) || random() < 0.12) continue
+        const x = cellX + random() * cell
+        const z = cellZ + random() * cell
+        if (isForestGround(x, z, 3, 4)) plantTree(kindFor(x, z), x, z, 0.75 + random() * 0.6, random)
+      }
+    }
+  }
+  // Dense where the player can walk, sparser out to the edge of the ground.
+  scatter(-175, 230, -185, 200, 7.5)
+  scatter(-300, 300, -380, 220, 11, (x, z) => x > -175 && x < 230 && z > -185 && z < 200)
+
+  // The hand-placed ring of trees framing the yard.
+  yardTrees.forEach(([x, z, scale], index) => {
+    if (distanceToRoad(x, z) < 2.5 || isOverWater(x, z, -4)) return
+    plantTree(index % 4 === 1 ? 'birch' : index % 5 === 2 ? 'pine' : 'spruce', x, z, scale * 0.82, random)
+  })
+
+  const treeParts = makeTreeParts()
+  for (const kind of ['spruce', 'pine', 'birch'] as TreeKind[]) {
+    const list = forestPlacements[kind]
+    for (const part of treeParts[kind]) {
+      const specs = list.map((tree) => ({
+        x: tree.x, y: 0, z: tree.z, rx: tree.leanX, ry: tree.rotation, rz: tree.leanZ,
+        sx: tree.scale, sy: tree.scale * (0.92 + (tree.tint - 0.8) * 0.4), sz: tree.scale,
+        tint: part.tinted ? tree.tint : undefined,
+      }))
+      // Full detail within about 100 m of the camera, a simpler version further out.
+      instanced(part.geometry, part.material, specs, true, 0, 100)
+      instanced(part.low, part.material, specs, false, 100, Number.POSITIVE_INFINITY, 120)
+    }
+  }
+
+  makeForestFloor(random)
+}
+
+function makeForestFloor(random: () => number): void {
+  const spot = (minX = -160, maxX = 215, minZ = -170, maxZ = 185): [number, number] => [minX + random() * (maxX - minX), minZ + random() * (maxZ - minZ)]
+
+  // Granite boulders, half sunk into the ground. The big ones block the way.
+  const boulders: InstanceSpec[] = []
+  for (let attempt = 0; attempt < 420 && boulders.length < 230; attempt += 1) {
+    const [x, z] = spot()
+    if (!isForestGround(x, z, 1.5, 2) || hitsObstacle(x, z, 0.6)) continue
+    const size = 0.3 + random() ** 2 * 1.9
+    boulders.push({ x, y: size * 0.18, z, rx: random() * 3, ry: random() * 6.3, rz: random() * 3, sx: size * (0.9 + random() * 0.5), sy: size * (0.5 + random() * 0.3), sz: size * (0.9 + random() * 0.4), tint: 0.78 + random() * 0.3 })
+    if (size > 0.65) addObstacle(x, z, size * 1.05)
+  }
+  instanced(roughen(new THREE.IcosahedronGeometry(1, 1), 0.4), forestMats.boulder, boulders, true, 0, 160)
+
+  // Moss patches.
+  const moss: InstanceSpec[] = []
+  for (let attempt = 0; attempt < 900 && moss.length < 480; attempt += 1) {
+    const [x, z] = spot()
+    if (!isForestGround(x, z, 1, 2)) continue
+    const size = 0.8 + random() * 2
+    moss.push({ x, y: -0.034 + random() * 0.006, z, rx: 0, ry: random() * 6.3, rz: 0, sx: size * (0.8 + random() * 0.5), sy: 1, sz: size, tint: 0.8 + random() * 0.35 })
+  }
+  instanced(roughen(new THREE.CircleGeometry(1, 10).rotateX(-Math.PI / 2), 0.5, true), forestMats.moss, moss, false, 0, 110)
+
+  // Blueberry shrubs in clusters, some with berries.
+  const shrubs: InstanceSpec[] = []
+  const berries: InstanceSpec[] = []
+  for (let cluster = 0; cluster < 340; cluster += 1) {
+    const [centerX, centerZ] = spot()
+    if (!isForestGround(centerX, centerZ, 1.2, 3)) continue
+    const count = 4 + Math.floor(random() * 7)
+    for (let index = 0; index < count; index += 1) {
+      const x = centerX + (random() - 0.5) * 5
+      const z = centerZ + (random() - 0.5) * 5
+      if (distanceToRoad(x, z) < 0.8 || hitsObstacle(x, z, 0.1)) continue
+      const width = 0.32 + random() * 0.26
+      const height = 0.2 + random() * 0.16
+      shrubs.push({ x, y: height * 0.55, z, rx: 0, ry: random() * 6.3, rz: 0, sx: width, sy: height, sz: width * (0.8 + random() * 0.4), tint: 0.8 + random() * 0.35 })
+      if (random() < 0.55) {
+        for (let berry = 0; berry < 3; berry += 1) {
+          const angle = random() * Math.PI * 2
+          berries.push({ x: x + Math.cos(angle) * width * 0.75, y: height * (0.7 + random() * 0.5), z: z + Math.sin(angle) * width * 0.75, rx: 0, ry: 0, rz: 0, sx: 0.035, sy: 0.035, sz: 0.035 })
+        }
+      }
+    }
+  }
+  instanced(roughen(new THREE.IcosahedronGeometry(1, 0), 0.35), forestMats.blueberry, shrubs, false, 0, 90)
+  instanced(new THREE.IcosahedronGeometry(1, 0), forestMats.berry, berries, false, 0, 45)
+
+  // Ferns: a rosette of tapered fronds arching outward.
+  const frondCount = 7
+  const fronds: THREE.BufferGeometry[] = []
+  for (let index = 0; index < frondCount; index += 1) {
+    const frond = new THREE.ConeGeometry(0.11, 0.85, 3)
+    frond.scale(1, 1, 0.3)
+    frond.translate(0, 0.42, 0)
+    frond.rotateX(0.85 + (index % 2) * 0.25)
+    frond.rotateY(index / frondCount * Math.PI * 2)
+    fronds.push(frond.toNonIndexed())
+  }
+  const ferns: InstanceSpec[] = []
+  for (let cluster = 0; cluster < 150; cluster += 1) {
+    const [centerX, centerZ] = spot()
+    if (!isForestGround(centerX, centerZ, 1.5, 3)) continue
+    const count = 3 + Math.floor(random() * 5)
+    for (let index = 0; index < count; index += 1) {
+      const x = centerX + (random() - 0.5) * 4
+      const z = centerZ + (random() - 0.5) * 4
+      if (distanceToRoad(x, z) < 0.8 || hitsObstacle(x, z, 0.1)) continue
+      const size = 0.7 + random() * 0.7
+      ferns.push({ x, y: 0, z, rx: 0, ry: random() * 6.3, rz: 0, sx: size, sy: size * (0.8 + random() * 0.4), sz: size, tint: 0.8 + random() * 0.35 })
+    }
+  }
+  instanced(mergeParts(fronds), forestMats.fern, ferns, false, 0, 90)
+
+  // Stumps and fallen logs.
+  const stumps: InstanceSpec[] = []
+  for (let attempt = 0; attempt < 200 && stumps.length < 85; attempt += 1) {
+    const [x, z] = spot()
+    if (!isForestGround(x, z, 1.5, 3) || hitsObstacle(x, z, 0.5)) continue
+    const size = 0.7 + random() * 0.7
+    stumps.push({ x, y: 0, z, rx: (random() - 0.5) * 0.1, ry: random() * 6.3, rz: (random() - 0.5) * 0.1, sx: size, sy: size * (0.7 + random() * 0.6), sz: size })
+    addObstacle(x, z, 0.3 * size)
+  }
+  const stumpBark = new THREE.CylinderGeometry(0.25, 0.32, 0.5, 9)
+  stumpBark.translate(0, 0.25, 0)
+  const stumpTop = new THREE.CylinderGeometry(0.245, 0.245, 0.02, 9)
+  stumpTop.translate(0, 0.505, 0)
+  instanced(stumpBark, forestMats.stumpBark, stumps, true, 0, 140)
+  instanced(stumpTop, forestMats.stumpTop, stumps, false, 0, 140)
+
+  const logs: InstanceSpec[] = []
+  for (let attempt = 0; attempt < 160 && logs.length < 45; attempt += 1) {
+    const [x, z] = spot()
+    if (!isForestGround(x, z, 3, 3) || hitsObstacle(x, z, 1.5)) continue
+    const length = 3 + random() * 4
+    const thickness = 0.8 + random() * 0.5
+    const angle = random() * Math.PI * 2
+    logs.push({ x, y: 0.2 * thickness, z, rx: 0, ry: angle, rz: (random() - 0.5) * 0.06, sx: length, sy: thickness, sz: thickness })
+    // Block the log along its length with a few circles.
+    for (const along of [-0.35, 0, 0.35]) addObstacle(x + Math.cos(angle) * length * along, z - Math.sin(angle) * length * along, 0.3 * thickness)
+  }
+  const logGeometry = roughen(new THREE.CylinderGeometry(0.24, 0.27, 1, 8, 3), 0.05)
+  logGeometry.rotateZ(Math.PI / 2)
+  instanced(logGeometry, forestMats.log, logs, true, 0, 140)
 }
 
 const gltfLoader = new GLTFLoader()
@@ -710,43 +1131,13 @@ function makeYard(): void {
     [-38, 23, 1.45], [-29, 34, 1.25], [-16, 39, 1.35], [0, 40, 1.25], [37, 34, 1.4], [41, 18, 1.3], [36, 5, 1.1],
     [-26, -17, 0.85], [31, -22, 0.9], [25, 31, 0.92], [-39, 1, 0.9], [13, -31, 0.9], [-4, 35, 0.9],
   ]
-  const isClearForTree = (x: number, z: number): boolean => distanceToRoad(x, z) > 2.5 && !isOverWater(x, z, -4)
-    && !solidColliders.some((collider) => x > collider.min.x - 2 && x < collider.max.x + 2 && z > collider.min.z - 2 && z < collider.max.z + 2)
-  treeLine.forEach(([x, z, scale], index) => { if (isClearForTree(x, z)) makeTree(x, z, index % 4 !== 1, scale) })
-  const surroundingTrees = [
-    [-105, -80, 1.2], [-116, -49, 1.1], [-94, -15, 1.25], [-112, 18, 1.35], [-91, 48, 1.1], [-101, 80, 1.2],
-    [-132, -68, 1.35], [-126, -25, 1.15], [-137, 32, 1.3], [-120, 70, 1.15],
-    [107, -89, 1.2], [118, -51, 1.35], [103, -17, 1.1], [116, 22, 1.25], [98, 54, 1.3], [121, 82, 1.1],
-    [142, -73, 1.25], [135, -31, 1.1], [141, 14, 1.35], [133, 59, 1.15],
-    [-84, -79, 1.1], [-112, -84, 1.2], [-145, -82, 1.1], [-95, -72, 1.3],
-    [112, -96, 1.25], [135, -95, 1.15], [153, -117, 1.3], [117, -99, 1.1],
-  ] as [number, number, number][]
-  surroundingTrees.forEach(([x, z, scale], index) => { if (isClearForTree(x, z)) makeTree(x, z, index % 4 !== 1, scale) })
-
-  // Forest lining Mastvägen and the boat road, like the wooded slope in the aerial photo.
-  let roadsideIndex = 0
-  for (const route of [mastvagenRoute, dockRoadRoute]) {
-    const curve = new THREE.CatmullRomCurve3(route.map(([x, z]) => new THREE.Vector3(x, 0, z)), false, 'centripetal')
-    const count = Math.floor(curve.getLength() / 7)
-    for (let step = 0; step <= count; step += 1) {
-      roadsideIndex += 1
-      const point = curve.getPointAt(step / count)
-      const tangent = curve.getTangentAt(step / count)
-      const side = roadsideIndex % 2 ? 1 : -1
-      const offset = 8 + Math.abs(Math.sin(roadsideIndex * 12.9898)) * 9
-      const x = point.x - tangent.z * offset * side
-      const z = point.z + tangent.x * offset * side
-      if (Math.abs(x) < 42 && Math.abs(z) < 42) continue
-      if (!isClearForTree(x, z)) continue
-      makeTree(x, z, roadsideIndex % 5 !== 2, 1 + Math.abs(Math.cos(roadsideIndex * 4.1)) * 0.45)
-    }
-  }
+  makeForest(treeLine as [number, number, number][])
 
   for (let i = 0; i < 38; i += 1) {
     const x = Math.sin(i * 19.2) * 34
     const z = Math.cos(i * 7.4) * 34
     if (Math.abs(x) < 15 && z > -8 && z < 22) continue
-    if (distanceToRoad(x, z) < 0.5) continue
+    if (distanceToRoad(x, z) < 0.5 || hitsObstacle(x, z, 0.2)) continue
     const stone = new THREE.Mesh(new THREE.DodecahedronGeometry(0.22 + (i % 4) * 0.08, 0), i % 2 ? mats.gravel : mats.concrete)
     stone.position.set(x, 0.08, z)
     stone.scale.y = 0.6
@@ -773,18 +1164,6 @@ function makeYard(): void {
 makeYard()
 
 const player = new THREE.Group()
-const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.42, 0.85, 3, 7), new THREE.MeshStandardMaterial({ color: '#d3c7ac', roughness: 0.82 }))
-body.position.y = 1.0
-body.castShadow = true
-player.add(body)
-const head = new THREE.Mesh(new THREE.SphereGeometry(0.27, 10, 8), new THREE.MeshStandardMaterial({ color: '#c99972', roughness: 0.88 }))
-head.position.y = 1.76
-head.castShadow = true
-player.add(head)
-const hair = new THREE.Mesh(new THREE.SphereGeometry(0.28, 10, 6), mats.trim)
-hair.position.set(0, 1.93, -0.025)
-hair.scale.y = 0.55
-player.add(hair)
 scene.add(player)
 player.position.set(0, 0, 21)
 
@@ -841,6 +1220,448 @@ const toast = document.querySelector<HTMLElement>('#toast')!
 const activityList = document.querySelector<HTMLElement>('#activity-list')!
 const mapPlayer = document.querySelector<SVGGElement>('#map-player')!
 
+// ---------------------------------------------------------------------------
+// Player figure and wardrobe. The figure is built from primitives at real scale (about 1.85 m tall),
+// facing local +z. Clothes are colours and extra parts on the body, so changing an outfit rebuilds it.
+
+type HairStyle = 'buzz' | 'short' | 'long' | 'bun'
+type TopStyle = 'tshirt' | 'tank' | 'sweater' | 'hoodie' | 'raincoat'
+type BottomsStyle = 'trousers' | 'shorts' | 'towel'
+type ShoeStyle = 'sneakers' | 'boots' | 'rubber-boots'
+type HatStyle = 'none' | 'cap' | 'beanie' | 'fishing-hat' | 'sauna-hat'
+type WardrobeSlot = 'hair' | 'top' | 'bottoms' | 'shoes' | 'hat'
+type Discovery = 'pier-end'
+
+type Outfit = {
+  skin: string
+  hair: HairStyle
+  hairColor: string
+  top: TopStyle
+  topColor: string
+  bottoms: BottomsStyle
+  bottomsColor: string
+  shoes: ShoeStyle
+  hat: HatStyle
+  hatColor: string
+}
+
+type WardrobeItem = { id: string; label: string; unlock?: { activity?: Activity; discovery?: Discovery; hint: string } }
+
+const wardrobeItems: Record<WardrobeSlot, WardrobeItem[]> = {
+  hair: [
+    { id: 'short', label: 'Short' },
+    { id: 'buzz', label: 'Buzz cut' },
+    { id: 'long', label: 'Long' },
+    { id: 'bun', label: 'Bun' },
+  ],
+  top: [
+    { id: 'sweater', label: 'Knit sweater' },
+    { id: 'tshirt', label: 'T-shirt' },
+    { id: 'tank', label: 'Tank top' },
+    { id: 'hoodie', label: 'Hoodie' },
+    { id: 'raincoat', label: 'Rain jacket', unlock: { activity: 'deck-storm', hint: 'Win the deck-before-the-rain dash' } },
+  ],
+  bottoms: [
+    { id: 'trousers', label: 'Trousers' },
+    { id: 'shorts', label: 'Shorts' },
+    { id: 'towel', label: 'Sauna towel', unlock: { activity: 'sauna', hint: 'Win the sauna contest' } },
+  ],
+  shoes: [
+    { id: 'boots', label: 'Boots' },
+    { id: 'sneakers', label: 'Sneakers' },
+    { id: 'rubber-boots', label: 'Rubber boots', unlock: { activity: 'garden', hint: 'Finish the garden harvest' } },
+  ],
+  hat: [
+    { id: 'none', label: 'No hat' },
+    { id: 'cap', label: 'Cap' },
+    { id: 'beanie', label: 'Beanie', unlock: { activity: 'trail-run', hint: 'Finish the twilight trail run' } },
+    { id: 'fishing-hat', label: 'Fishing hat', unlock: { discovery: 'pier-end', hint: 'Walk to the end of the long pier' } },
+    { id: 'sauna-hat', label: 'Sauna hat', unlock: { activity: 'sauna-series', hint: 'Finish the sauna-night series' } },
+  ],
+}
+
+const wardrobeSlotTitles: Record<WardrobeSlot, string> = { hair: 'Hair', top: 'Top', bottoms: 'Bottoms', shoes: 'Shoes', hat: 'Hat' }
+const skinTones = ['#f1c9a5', '#d9a47c', '#b27a52', '#7d4e33', '#4f3123']
+const wardrobeColours: Partial<Record<WardrobeSlot, string[]>> = {
+  hair: ['#2b231d', '#5a3a22', '#a86b3c', '#d8b36a', '#b8b2a6', '#8f2f22'],
+  top: ['#7f3028', '#e9e4d6', '#3d4f63', '#56603f', '#d9a441', '#2e3130'],
+  bottoms: ['#3b4a5e', '#2e3130', '#7a6a52', '#5e6b4a', '#c9bfa6'],
+  hat: ['#3d4f63', '#7f3028', '#d9a441', '#e9e4d6', '#56603f'],
+}
+const colourKeys: Partial<Record<WardrobeSlot, 'hairColor' | 'topColor' | 'bottomsColor' | 'hatColor'>> = { hair: 'hairColor', top: 'topColor', bottoms: 'bottomsColor', hat: 'hatColor' }
+
+const defaultOutfit: Outfit = {
+  skin: '#d9a47c', hair: 'short', hairColor: '#5a3a22', top: 'sweater', topColor: '#7f3028',
+  bottoms: 'trousers', bottomsColor: '#3b4a5e', shoes: 'boots', hat: 'none', hatColor: '#3d4f63',
+}
+
+let discoveries: Discovery[] = loadDiscoveries()
+let outfit: Outfit = loadOutfit()
+let wardrobeOpen = false
+let wardrobeBlend = 0
+let wardrobeFacing = 0
+let wardrobeCamera: { look: THREE.Vector3; position: THREE.Vector3 } | null = null
+const cameraRay = new THREE.Raycaster()
+
+// Pick a close-up camera spot in front of the figure with nothing in the way: low and close first,
+// then higher and looking down, so hedges, railings and walls don't block the view.
+function planWardrobeCamera(narrowView: boolean): { look: THREE.Vector3; position: THREE.Vector3 } {
+  const front = new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw))
+  const right = new THREE.Vector3(front.z, 0, -front.x)
+  // Keep the figure clear of the wardrobe panel: to its right on wide screens, above it on narrow ones.
+  const look = player.position.clone().add(new THREE.Vector3(0, narrowView ? 0.55 : 1.05, 0)).addScaledVector(right, narrowView ? 0 : -0.6)
+  // Test sight lines from the knees, chest and head, so a low wall can't hide the legs.
+  const checkpoints = [0.45, 1.2, 1.75].map((height) => player.position.clone().add(new THREE.Vector3(0, height, 0)))
+  const obstacles = scene.children.filter((object) => object !== player)
+  const scale = narrowView ? 1.3 : 1
+  const options: [number, number][] = [[0.3, 3.4], [0.3, 2.7], [1.3, 3.3], [2.4, 3.1], [3.6, 2.9], [5.2, 2.6]]
+  let best = { position: look.clone(), clear: -1 }
+  for (const [lift, distance] of options) {
+    const position = look.clone().addScaledVector(front, distance * scale).add(new THREE.Vector3(0, lift, 0))
+    const clear = checkpoints.filter((point) => {
+      // Cast from the camera toward the body, so obstacles the player stands inside still count.
+      const toPoint = point.clone().sub(position)
+      cameraRay.set(position, toPoint.clone().normalize())
+      cameraRay.far = toPoint.length()
+      return !cameraRay.intersectObjects(obstacles, true).length
+    }).length
+    if (clear > best.clear) best = { position, clear }
+    if (clear === checkpoints.length) break
+  }
+  return { look, position: best.position }
+}
+let walkPhase = 0
+let walkBlend = 0
+
+type Rig = {
+  hips: THREE.Group; spine: THREE.Group; head: THREE.Group
+  leftShoulder: THREE.Group; rightShoulder: THREE.Group; leftElbow: THREE.Group; rightElbow: THREE.Group
+  leftHip: THREE.Group; rightHip: THREE.Group; leftKnee: THREE.Group; rightKnee: THREE.Group
+}
+const hipHeight = 0.92
+let rig: Rig = buildFigure(outfit)
+
+function loadDiscoveries(): Discovery[] {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem('logarn-local-legends-discoveries') || '[]')
+    return Array.isArray(saved) ? saved.filter((entry): entry is Discovery => entry === 'pier-end') : []
+  } catch {
+    return []
+  }
+}
+
+function isItemUnlocked(item: WardrobeItem): boolean {
+  if (!item.unlock) return true
+  if (item.unlock.activity) return completed.includes(item.unlock.activity)
+  return !!item.unlock.discovery && discoveries.includes(item.unlock.discovery)
+}
+
+function loadOutfit(): Outfit {
+  let saved: Partial<Outfit> = {}
+  try {
+    saved = JSON.parse(window.localStorage.getItem('logarn-local-legends-outfit') || '{}') || {}
+  } catch {
+    saved = {}
+  }
+  const result: Outfit = { ...defaultOutfit }
+  for (const slot of Object.keys(wardrobeItems) as WardrobeSlot[]) {
+    const item = wardrobeItems[slot].find((entry) => entry.id === saved[slot])
+    if (item && isItemUnlocked(item)) (result as Record<string, string>)[slot] = item.id
+    const colourKey = colourKeys[slot]
+    if (colourKey && wardrobeColours[slot]!.includes(saved[colourKey] as string)) result[colourKey] = saved[colourKey] as string
+  }
+  if (skinTones.includes(saved.skin as string)) result.skin = saved.skin as string
+  return result
+}
+
+function saveOutfit(): void {
+  try {
+    window.localStorage.setItem('logarn-local-legends-outfit', JSON.stringify(outfit))
+  } catch {
+    // Keep the outfit for this visit only.
+  }
+}
+
+function figureMaterial(color: string, roughness = 0.82): THREE.MeshStandardMaterial {
+  return new THREE.MeshStandardMaterial({ color, roughness })
+}
+
+function limb(parent: THREE.Object3D, radius: number, length: number, material: THREE.Material, y = 0): THREE.Mesh {
+  // A capsule hanging down from its parent's pivot.
+  const total = length + radius * 2
+  const mesh = new THREE.Mesh(new THREE.CapsuleGeometry(radius, length, 5, 14), material)
+  mesh.position.y = y - total / 2
+  mesh.castShadow = true
+  parent.add(mesh)
+  return mesh
+}
+
+function part(parent: THREE.Object3D, geometry: THREE.BufferGeometry, material: THREE.Material, x: number, y: number, z: number): THREE.Mesh {
+  const mesh = new THREE.Mesh(geometry, material)
+  mesh.position.set(x, y, z)
+  mesh.castShadow = true
+  parent.add(mesh)
+  return mesh
+}
+
+function pivot(parent: THREE.Object3D, x: number, y: number, z = 0): THREE.Group {
+  const group = new THREE.Group()
+  group.position.set(x, y, z)
+  parent.add(group)
+  return group
+}
+
+function disposeFigure(): void {
+  const old = player.getObjectByName('figure')
+  if (!old) return
+  old.traverse((object) => {
+    if (!(object instanceof THREE.Mesh)) return
+    object.geometry.dispose()
+    ;(Array.isArray(object.material) ? object.material : [object.material]).forEach((material) => material.dispose())
+  })
+  player.remove(old)
+}
+
+function buildFigure(look: Outfit): Rig {
+  disposeFigure()
+  const skin = figureMaterial(look.skin, 0.7)
+  const hairMat = figureMaterial(look.hairColor, 0.9)
+  hairMat.side = THREE.DoubleSide
+  const topMat = figureMaterial(look.topColor, look.top === 'raincoat' ? 0.45 : 0.88)
+  const bottomsMat = figureMaterial(look.bottoms === 'towel' ? '#eeeae0' : look.bottomsColor, 0.9)
+  const hatMat = figureMaterial(look.hat === 'sauna-hat' ? '#cdbb99' : look.hatColor, 0.92)
+  hatMat.side = THREE.DoubleSide
+  const darkMat = figureMaterial('#1f211e', 0.5)
+  const shoeColours: Record<ShoeStyle, string> = { sneakers: '#ece8de', boots: '#5b3f2a', 'rubber-boots': '#3f5a3a' }
+  const shoeMat = figureMaterial(shoeColours[look.shoes], look.shoes === 'rubber-boots' ? 0.4 : 0.8)
+  const soleMat = figureMaterial('#2a2a27', 0.9)
+
+  const figure = new THREE.Group()
+  figure.name = 'figure'
+  player.add(figure)
+
+  const hips = pivot(figure, 0, hipHeight)
+  const pelvis = part(hips, new THREE.CapsuleGeometry(0.11, 0.14, 5, 14), bottomsMat, 0, 0.02, 0)
+  pelvis.rotation.z = Math.PI / 2
+  pelvis.scale.set(1, 1, 0.78)
+
+  // Legs: hip pivot, thigh, knee pivot, shin, foot.
+  const legs = [1, -1].map((side) => {
+    const hip = pivot(hips, side * 0.1, 0)
+    const coveredShin = look.bottoms === 'trousers'
+    const thighMat = look.bottoms === 'towel' ? skin : bottomsMat
+    limb(hip, look.bottoms === 'shorts' ? 0.082 : 0.075, 0.3, thighMat)
+    const knee = pivot(hip, 0, -0.45)
+    limb(knee, coveredShin ? 0.066 : 0.06, 0.27, coveredShin ? bottomsMat : skin)
+    const foot = part(knee, new THREE.BoxGeometry(0.11, 0.08, 0.25), shoeMat, 0, -0.43, 0.045)
+    part(knee, new THREE.BoxGeometry(0.115, 0.025, 0.26), look.shoes === 'sneakers' ? soleMat : shoeMat, 0, -0.458, 0.045)
+    part(foot, new THREE.SphereGeometry(0.056, 12, 8), shoeMat, 0, 0, 0.11).scale.set(1, 0.72, 0.6)
+    if (look.shoes !== 'sneakers') {
+      const height = look.shoes === 'rubber-boots' ? 0.3 : 0.15
+      part(knee, new THREE.CylinderGeometry(0.072, 0.066, height, 14), shoeMat, 0, -0.39 + height / 2, 0)
+    }
+    return { hip, knee }
+  })
+
+  if (look.bottoms === 'towel') {
+    const towel = part(hips, new THREE.CylinderGeometry(0.19, 0.22, 0.36, 18), bottomsMat, 0, -0.1, 0)
+    towel.scale.set(1.12, 1, 0.82)
+    const fold = part(hips, new THREE.BoxGeometry(0.06, 0.34, 0.03), figureMaterial('#d9d3c4', 0.9), 0.1, -0.1, 0.165)
+    fold.rotation.z = 0.08
+  }
+
+  // Torso and clothing details.
+  const spine = pivot(hips, 0, 0.04)
+  const torso = part(spine, new THREE.CapsuleGeometry(0.16, 0.3, 6, 18), topMat, 0, 0.33, 0)
+  torso.scale.set(1.12, 1, 0.74)
+  if (look.top === 'sweater') {
+    const band = part(spine, new THREE.CylinderGeometry(0.166, 0.166, 0.07, 18, 1, true), figureMaterial(look.topColor === '#e9e4d6' ? '#3d4f63' : '#e9e4d6', 0.9), 0, 0.42, 0)
+    band.scale.set(1.12, 1, 0.74)
+    const hem = part(spine, new THREE.CylinderGeometry(0.168, 0.168, 0.04, 18, 1, true), topMat, 0, 0.08, 0)
+    hem.scale.set(1.12, 1, 0.76)
+  }
+  if (look.top === 'hoodie') {
+    part(spine, new THREE.SphereGeometry(0.13, 16, 10, 0, Math.PI * 2, 0, Math.PI / 1.7), topMat, 0, 0.6, -0.09).scale.set(1, 0.75, 0.75)
+    for (const x of [-0.04, 0.04]) rod(spine, new THREE.Vector3(x, 0.6, 0.11), new THREE.Vector3(x * 1.2, 0.46, 0.125), 0.007, figureMaterial('#e9e4d6', 0.9))
+    const pocketMat = figureMaterial(`#${new THREE.Color(look.topColor).multiplyScalar(0.82).getHexString()}`, 0.9)
+    part(spine, new THREE.BoxGeometry(0.19, 0.08, 0.02), pocketMat, 0, 0.18, 0.112)
+  }
+  if (look.top === 'raincoat') {
+    const skirt = part(spine, new THREE.CylinderGeometry(0.17, 0.2, 0.32, 18, 1, true), topMat, 0, -0.08, 0)
+    skirt.scale.set(1.14, 1, 0.82)
+    const collar = part(spine, new THREE.TorusGeometry(0.08, 0.025, 8, 18), topMat, 0, 0.62, 0)
+    collar.rotation.x = Math.PI / 2
+    for (let index = 0; index < 4; index += 1) part(spine, new THREE.SphereGeometry(0.012, 8, 6), darkMat, 0, 0.5 - index * 0.13, 0.122 + (index === 3 ? 0.03 : 0))
+  }
+
+  part(spine, new THREE.CylinderGeometry(0.048, 0.055, 0.1, 12), skin, 0, 0.66, 0)
+
+  // Head, face, hair and hat.
+  const head = pivot(spine, 0, 0.7)
+  const skull = part(head, new THREE.SphereGeometry(0.125, 24, 18), skin, 0, 0.1, 0)
+  skull.scale.set(0.95, 1.06, 1)
+  for (const x of [-0.045, 0.045]) part(head, new THREE.SphereGeometry(0.014, 10, 8), darkMat, x, 0.115, 0.112)
+  part(head, new THREE.SphereGeometry(0.02, 10, 8), skin, 0, 0.085, 0.124).scale.set(1, 1.2, 1)
+  for (const x of [-0.118, 0.118]) part(head, new THREE.SphereGeometry(0.026, 10, 8), skin, x, 0.1, 0).scale.set(0.5, 1, 0.8)
+
+  const hairCap = (radius: number, coverage: number, tilt: number): void => {
+    const cap = part(head, new THREE.SphereGeometry(radius, 24, 14, 0, Math.PI * 2, 0, coverage), hairMat, 0, 0.1, -0.005)
+    cap.rotation.x = -tilt
+    cap.scale.set(0.96, 1.08, 1.02)
+  }
+  if (look.hair === 'buzz') hairCap(0.129, 1.45, 0.35)
+  else hairCap(0.134, 1.5, 0.45)
+  if (look.hair === 'long') {
+    const curtain = part(head, new THREE.CapsuleGeometry(0.1, 0.14, 5, 14), hairMat, 0, 0.0, -0.065)
+    curtain.scale.set(1.15, 1, 0.55)
+  }
+  if (look.hair === 'bun') part(head, new THREE.SphereGeometry(0.055, 14, 10), hairMat, 0, 0.215, -0.07)
+
+  if (look.hat !== 'none') {
+    const hat = pivot(head, 0, 0.1)
+    if (look.hat === 'cap') {
+      hat.rotation.x = -0.12
+      part(hat, new THREE.SphereGeometry(0.139, 24, 12, 0, Math.PI * 2, 0, 1.35), hatMat, 0, 0, 0).scale.set(0.98, 1.05, 1.02)
+      const brim = part(hat, new THREE.CylinderGeometry(0.095, 0.095, 0.012, 20, 1, false, -Math.PI / 2, Math.PI), hatMat, 0, 0.03, 0.115)
+      brim.scale.set(1, 1, 0.95)
+      brim.rotation.x = 0.12
+      part(hat, new THREE.SphereGeometry(0.012, 8, 6), hatMat, 0, 0.145, 0)
+    } else if (look.hat === 'beanie') {
+      hat.rotation.x = -0.2
+      part(hat, new THREE.SphereGeometry(0.142, 24, 14, 0, Math.PI * 2, 0, 1.55), hatMat, 0, 0, 0).scale.set(0.98, 1.12, 1.02)
+      part(hat, new THREE.CylinderGeometry(0.145, 0.145, 0.055, 24, 1, true), hatMat, 0, 0.02, 0).scale.set(0.98, 1, 1.02)
+      part(hat, new THREE.SphereGeometry(0.042, 12, 8), figureMaterial('#e9e4d6', 0.95), 0, 0.17, 0)
+    } else if (look.hat === 'fishing-hat') {
+      hat.rotation.x = -0.1
+      part(hat, new THREE.CylinderGeometry(0.11, 0.14, 0.11, 24), hatMat, 0, 0.09, 0)
+      part(hat, new THREE.CylinderGeometry(0.14, 0.22, 0.035, 28, 1, true), hatMat, 0, 0.03, 0)
+    } else {
+      // Felt sauna hat: a soft bell with a rolled brim.
+      part(hat, new THREE.CylinderGeometry(0.05, 0.145, 0.19, 24), hatMat, 0, 0.11, 0)
+      part(hat, new THREE.SphereGeometry(0.05, 12, 8), hatMat, 0, 0.205, 0)
+      part(hat, new THREE.TorusGeometry(0.15, 0.03, 10, 28), hatMat, 0, 0.03, 0).rotation.x = Math.PI / 2
+    }
+  }
+
+  // Arms: shoulder pivot, upper arm, elbow pivot, forearm, hand.
+  const arms = [1, -1].map((side) => {
+    const shoulder = pivot(spine, side * 0.2, 0.55)
+    const upperMat = look.top === 'tank' ? skin : topMat
+    const lowerMat = look.top === 'tshirt' || look.top === 'tank' ? skin : topMat
+    limb(shoulder, look.top === 'tank' ? 0.05 : 0.058, 0.2, upperMat)
+    const elbow = pivot(shoulder, 0, -0.3)
+    limb(elbow, lowerMat === skin ? 0.045 : 0.052, 0.18, lowerMat)
+    part(elbow, new THREE.SphereGeometry(0.052, 14, 10), skin, 0, -0.31, 0.005).scale.set(0.75, 1.15, 0.6)
+    if (look.top !== 'tshirt' && look.top !== 'tank') part(elbow, new THREE.CylinderGeometry(0.054, 0.054, 0.04, 14), topMat, 0, -0.26, 0)
+    return { shoulder, elbow }
+  })
+
+  return {
+    hips, spine, head,
+    leftShoulder: arms[0].shoulder, rightShoulder: arms[1].shoulder, leftElbow: arms[0].elbow, rightElbow: arms[1].elbow,
+    leftHip: legs[0].hip, rightHip: legs[1].hip, leftKnee: legs[0].knee, rightKnee: legs[1].knee,
+  }
+}
+
+function animateFigure(delta: number, moving: boolean): void {
+  walkBlend = THREE.MathUtils.damp(walkBlend, moving ? 1 : 0, 10, delta)
+  if (moving) walkPhase += delta * 9.5
+  const time = performance.now() * 0.001
+  const swing = Math.sin(walkPhase)
+  const lift = Math.cos(walkPhase)
+  const breathe = Math.sin(time * 1.7) * (1 - walkBlend)
+
+  rig.leftHip.rotation.x = -swing * 0.7 * walkBlend
+  rig.rightHip.rotation.x = swing * 0.7 * walkBlend
+  rig.leftKnee.rotation.x = (Math.max(0, lift) * 1.1 + 0.08) * walkBlend
+  rig.rightKnee.rotation.x = (Math.max(0, -lift) * 1.1 + 0.08) * walkBlend
+  rig.leftShoulder.rotation.set(swing * 0.6 * walkBlend + breathe * 0.02, 0, 0.09 + breathe * 0.01)
+  rig.rightShoulder.rotation.set(-swing * 0.6 * walkBlend + breathe * 0.02, 0, -0.09 - breathe * 0.01)
+  rig.leftElbow.rotation.x = -0.18 - walkBlend * (0.55 + Math.max(0, -swing) * 0.3)
+  rig.rightElbow.rotation.x = -0.18 - walkBlend * (0.55 + Math.max(0, swing) * 0.3)
+  rig.hips.position.y = hipHeight + (Math.abs(lift) * 0.05 - 0.03) * walkBlend
+  rig.spine.rotation.set(0.13 * walkBlend + breathe * 0.012, swing * 0.14 * walkBlend, 0)
+  rig.head.rotation.set(-0.08 * walkBlend, -swing * 0.1 * walkBlend, 0)
+}
+
+// Turn the figure smoothly toward the direction of travel.
+function turnFigure(targetAngle: number, delta: number): void {
+  const difference = THREE.MathUtils.euclideanModulo(targetAngle - player.rotation.y + Math.PI, Math.PI * 2) - Math.PI
+  player.rotation.y += difference * Math.min(1, delta * 12)
+}
+
+const wardrobePanel = document.querySelector<HTMLElement>('#wardrobe')!
+const wardrobeSections = document.querySelector<HTMLElement>('#wardrobe-sections')!
+const gameShell = document.querySelector<HTMLElement>('.game-shell')!
+
+function renderWardrobe(): void {
+  const swatches = (values: string[], current: string, key: string): string => `<div class="swatch-row">${values.map((value) =>
+    `<button class="swatch${value === current ? ' selected' : ''}" type="button" data-colour-key="${key}" data-colour="${value}" style="--swatch:${value}" aria-label="Colour ${value}" aria-pressed="${value === current}"></button>`).join('')}</div>`
+  let html = `<section class="wardrobe-section"><h3>Skin tone</h3>${swatches(skinTones, outfit.skin, 'skin')}</section>`
+  for (const slot of Object.keys(wardrobeItems) as WardrobeSlot[]) {
+    const chips = wardrobeItems[slot].map((item) => {
+      const unlocked = isItemUnlocked(item)
+      const selected = outfit[slot] === item.id
+      return `<button class="wardrobe-chip${selected ? ' selected' : ''}${unlocked ? '' : ' locked'}" type="button" data-slot="${slot}" data-item="${item.id}" ${unlocked ? '' : 'disabled'} aria-pressed="${selected}" title="${unlocked ? item.label : item.unlock!.hint}">${item.label}${unlocked ? '' : '<small>LOCKED</small>'}</button>`
+    }).join('')
+    const colourKey = colourKeys[slot]
+    const showColours = colourKey && !(slot === 'bottoms' && outfit.bottoms === 'towel') && !(slot === 'hat' && (outfit.hat === 'none' || outfit.hat === 'sauna-hat'))
+    html += `<section class="wardrobe-section"><h3>${wardrobeSlotTitles[slot]}</h3><div class="chip-row">${chips}</div>${showColours ? swatches(wardrobeColours[slot]!, outfit[colourKey!], colourKey!) : ''}</section>`
+  }
+  const lockedCount = Object.values(wardrobeItems).flat().filter((item) => !isItemUnlocked(item)).length
+  html += `<p class="wardrobe-hint">${lockedCount ? `${lockedCount} more ${lockedCount === 1 ? 'piece' : 'pieces'} to earn around Logarn. Hover a locked piece for a clue.` : 'Every piece found. A true local legend.'}</p>`
+  wardrobeSections.innerHTML = html
+}
+
+function setWardrobeOpen(open: boolean): void {
+  if (open && activeActivity) return
+  wardrobeOpen = open
+  keys.clear()
+  wardrobePanel.classList.toggle('open', open)
+  wardrobePanel.setAttribute('aria-hidden', String(!open))
+  gameShell.classList.toggle('wardrobe-open', open)
+  // Turn to face the camera, so the close-up moves in along a line of sight that is already clear.
+  if (open) {
+    wardrobeFacing = yaw
+    wardrobeCamera = null
+    renderWardrobe()
+  }
+}
+
+function updateOutfit(change: Partial<Outfit>): void {
+  outfit = { ...outfit, ...change }
+  rig = buildFigure(outfit)
+  saveOutfit()
+  renderWardrobe()
+}
+
+wardrobeSections.addEventListener('click', (event) => {
+  const target = event.target as HTMLElement
+  const chip = target.closest<HTMLButtonElement>('[data-slot]')
+  if (chip && !chip.disabled) updateOutfit({ [chip.dataset.slot!]: chip.dataset.item } as Partial<Outfit>)
+  const swatch = target.closest<HTMLButtonElement>('[data-colour-key]')
+  if (swatch) updateOutfit({ [swatch.dataset.colourKey!]: swatch.dataset.colour } as Partial<Outfit>)
+})
+document.querySelectorAll<HTMLElement>('[data-wardrobe-close]').forEach((button) => button.addEventListener('click', () => setWardrobeOpen(false)))
+document.querySelector<HTMLButtonElement>('#wardrobe-toggle')!.addEventListener('click', () => setWardrobeOpen(!wardrobeOpen))
+
+function announceUnlocks(activity: Activity): void {
+  const labels = Object.values(wardrobeItems).flat().filter((item) => item.unlock?.activity === activity).map((item) => item.label)
+  if (labels.length) window.setTimeout(() => showToast(`New in the wardrobe: ${labels.join(', ')}. Press C to try it on.`), 2700)
+}
+
+function discover(discovery: Discovery, message: string): void {
+  if (discoveries.includes(discovery)) return
+  discoveries = [...discoveries, discovery]
+  try {
+    window.localStorage.setItem('logarn-local-legends-discoveries', JSON.stringify(discoveries))
+  } catch {
+    // Keep it for this visit only.
+  }
+  showToast(message)
+  if (wardrobeOpen) renderWardrobe()
+}
+
 function showToast(message: string): void {
   toast.textContent = message
   toast.classList.add('visible')
@@ -868,6 +1689,7 @@ function isActivityUnlocked(activity: Activity): boolean {
 
 function openActivity(activity: Activity): void {
   if (!isActivityUnlocked(activity)) return
+  if (wardrobeOpen) setWardrobeOpen(false)
   activeActivity = activity
   activityStarted = false
   overlay.classList.add('open')
@@ -1020,7 +1842,10 @@ function breathe(): void {
 function finishActivity(activity: Activity, message: string, success = true): void {
   activityStarted = false
   if (success) {
-    if (!completed.includes(activity)) completed.push(activity)
+    if (!completed.includes(activity)) {
+      completed.push(activity)
+      announceUnlocks(activity)
+    }
     try {
       window.localStorage.setItem('logarn-local-legends-progress', JSON.stringify(completed))
     } catch {
@@ -1179,8 +2004,10 @@ window.addEventListener('keydown', (event) => {
   const key = event.key.toLowerCase()
   if (['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(key)) event.preventDefault()
   if (event.repeat && activeActivity) return
-  if (!activeActivity) keys.add(key)
-  if (key === 'e' && nearbyActivity && !activeActivity) openActivity(nearbyActivity)
+  if (key === 'escape' && wardrobeOpen) setWardrobeOpen(false)
+  if (key === 'c' && !activeActivity && !event.repeat) setWardrobeOpen(!wardrobeOpen)
+  if (!activeActivity && !wardrobeOpen) keys.add(key)
+  if (key === 'e' && nearbyActivity && !activeActivity && !wardrobeOpen) openActivity(nearbyActivity)
   if (key === ' ' && (activeActivity === 'sauna' || activeActivity === 'sauna-series') && activityStarted) breathe()
   if (activeActivity === 'smoker' && activityStarted && key === 'arrowleft') changeDamper(-0.08)
   if (activeActivity === 'smoker' && activityStarted && key === 'arrowright') changeDamper(0.08)
@@ -1222,6 +2049,12 @@ canvas.addEventListener('pointerdown', (event) => {
 canvas.addEventListener('pointerup', () => { pointerDown = false })
 canvas.addEventListener('pointermove', (event) => {
   if (!pointerDown) return
+  if (wardrobeOpen) {
+    wardrobeFacing += (event.clientX - lastPointerX) * 0.01
+    lastPointerX = event.clientX
+    lastPointerY = event.clientY
+    return
+  }
   yaw -= (event.clientX - lastPointerX) * 0.004
   cameraPitch = THREE.MathUtils.clamp(cameraPitch + (event.clientY - lastPointerY) * 0.004, -0.12, 0.2)
   lastPointerX = event.clientX
@@ -1234,15 +2067,23 @@ function animate(): void {
   const delta = Math.min(clock.getDelta(), 0.05)
   const forward = Number(keys.has('w') || keys.has('arrowup')) - Number(keys.has('s') || keys.has('arrowdown'))
   const sideways = Number(keys.has('d')) - Number(keys.has('a'))
-  if (forward || sideways) {
+  const moving = !wardrobeOpen && !!(forward || sideways)
+  if (moving) {
     const direction = new THREE.Vector3(-Math.sin(yaw) * forward + Math.cos(yaw) * sideways, 0, -Math.cos(yaw) * forward - Math.sin(yaw) * sideways).normalize()
     const nextX = THREE.MathUtils.clamp(player.position.x + direction.x * delta * 5.1, -160, 215)
     const nextZ = THREE.MathUtils.clamp(player.position.z + direction.z * delta * 5.1, -170, 185)
     if (canStandAt(nextX, player.position.z)) player.position.x = nextX
     if (canStandAt(player.position.x, nextZ)) player.position.z = nextZ
     player.position.y = isOnPier(player.position.x, player.position.z) ? 0.58 : 0
-    player.rotation.y = Math.atan2(direction.x, direction.z)
-    body.position.y = 1.0 + Math.sin(performance.now() * 0.012) * 0.045
+    turnFigure(Math.atan2(direction.x, direction.z), delta)
+  }
+  if (wardrobeOpen) turnFigure(wardrobeFacing, delta)
+  animateFigure(delta, moving)
+  windTime.value = performance.now() * 0.001
+  cutawayTarget.value.set(player.position.x, player.position.y + 1.2, player.position.z)
+  if (!discoveries.includes('pier-end') && isOnPier(player.position.x, player.position.z)
+    && Math.hypot(player.position.x - piers[0].end[0], player.position.z - piers[0].end[1]) < 7) {
+    discover('pier-end', 'The end of the long pier. You found a fishing hat. Press C to try it on.')
   }
 
   const target = player.position.clone().add(new THREE.Vector3(0, 1.35, 0))
@@ -1251,11 +2092,19 @@ function animate(): void {
   const followHeight = narrowView ? 7.5 : 6.4
   const behind = new THREE.Vector3(Math.sin(yaw) * followDistance, followHeight + cameraPitch * followDistance, Math.cos(yaw) * followDistance)
   camera.position.copy(target).add(behind)
-  camera.lookAt(target.x, target.y + 0.55, target.z)
+  const lookTarget = new THREE.Vector3(target.x, target.y + 0.55, target.z)
+  wardrobeBlend = THREE.MathUtils.damp(wardrobeBlend, wardrobeOpen ? 1 : 0, 5, delta)
+  if (wardrobeBlend > 0.001) {
+    if (!wardrobeCamera) wardrobeCamera = planWardrobeCamera(narrowView)
+    const blend = THREE.MathUtils.smoothstep(wardrobeBlend, 0, 1)
+    camera.position.lerp(wardrobeCamera.position, blend)
+    lookTarget.lerp(wardrobeCamera.look, blend)
+  }
+  camera.lookAt(lookTarget)
 
   const nearest = nearestActivity()
   nearbyActivity = nearest?.type || null
-  prompt.classList.toggle('visible', !!nearest && !activeActivity)
+  prompt.classList.toggle('visible', !!nearest && !activeActivity && !wardrobeOpen)
   if (nearest) {
     prompt.querySelector('span')!.textContent = nearest.type === 'sauna' ? 'Enter sauna contest' : 'Tend the smokehouse'
     document.querySelector<HTMLElement>('#distance')!.textContent = `${Math.round(nearest.distance)} m away`
@@ -1322,6 +2171,7 @@ function animate(): void {
   // Minimap uses 0.35 map units per metre with the house at (71, 78).
   mapPlayer.setAttribute('transform', `translate(${(71 + player.position.x * 0.35).toFixed(1)} ${(78 + player.position.z * 0.35).toFixed(1)})`)
 
+  updateForestChunks(camera.position)
   renderer.render(scene, camera)
   requestAnimationFrame(animate)
 }
